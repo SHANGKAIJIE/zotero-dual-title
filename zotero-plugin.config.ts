@@ -15,6 +15,54 @@ export default defineConfig({
 
   build: {
     assets: ["addon/**/*.*"],
+    // update.json 生成配置：保留全部历史版本列表、不生成 update_hash（参考 addon/update.json 简洁格式）
+    makeUpdateJson: {
+      updates: [
+        {
+          version: "0.1.7",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.7/dual-title.xpi",
+        },
+        {
+          version: "0.1.6",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.6/dual-title.xpi",
+        },
+        {
+          version: "0.1.5",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.5/dual-title.xpi",
+        },
+        {
+          version: "0.1.4",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.4/dual-title.xpi",
+        },
+        {
+          version: "0.1.3",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.3/dual-title.xpi",
+        },
+        {
+          version: "0.1.2",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.2/dual-title.xpi",
+        },
+        {
+          version: "0.1.1",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.1/dual-title.xpi",
+        },
+        {
+          version: "0.1.0",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.0/dual-title.xpi",
+        },
+      ],
+      hash: false,
+      // 参考 addon/update.json 简洁格式：不生成 applications 字段
+      applications: false,
+    },
     define: {
       ...pkg.config,
       author: pkg.author,

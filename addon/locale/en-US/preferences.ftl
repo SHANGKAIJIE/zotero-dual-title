@@ -1,5 +1,7 @@
 # Dual Title — preferences localization (English)
-pref-section-basic = Dual Title Settings
+pref-section-basic = General
+pref-section-subtitle = Subtitle
+pref-section-rowheight = Row Height
 pref-enable-dual-title =
     .label = Enable dual title display
 pref-display-mode = Title content:
@@ -20,8 +22,10 @@ pref-auto-translate =
     .label = Auto-translate new items
 pref-font-size = Subtitle font size:
 pref-font-size-unit = px
-pref-font-color = Subtitle color:
+pref-font-color-light = Subtitle color (Light):
+pref-font-color-dark = Subtitle color (Dark):
 pref-font-color-reset = Reset
+pref-color-theme-hint = Light/Dark subtitle colors follow Zotero's theme
 pref-subtitle-font-weight = Subtitle font weight:
 pref-subtitle-font-weight-normal =
     .label = Regular

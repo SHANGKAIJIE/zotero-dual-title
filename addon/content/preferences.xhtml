@@ -2,42 +2,40 @@
   <html:link rel="localization" href="__addonRef__-preferences.ftl" />
 </linkset>
 <html:style>
-  /* 偏好面板样式（参考 zotero-hover-translate-eudic） */
-  html|h3 {
-    font-size: 18px !important;
-    font-weight: 700 !important;
-    margin: 0 0 6px 0 !important;
-  }
-  /* 一致的标签列宽度 */
+  /* 偏好面板样式（标题字体与分组间距参考 zotero-pdf-translate） */
+  /* 一致的标签列宽度（120px 容纳「副标题颜色（亮）：」等长标签，禁止折行） */
   .pref-label {
-    width: 110px;
-    min-width: 110px;
+    width: 120px;
+    min-width: 120px;
     text-align: right;
     margin-right: 6px;
-  }
-  /* 链接式文本按钮 */
-  .text-link {
-    color: -moz-nativehyperlinktext;
-    text-decoration: underline;
-    cursor: pointer;
-  }
-  .text-link:hover {
-    color: highlight;
+    white-space: nowrap;
   }
   /* 数字输入框文字居中（Bug #9） */
   html|input[type="number"] {
     text-align: center;
   }
+  /* 颜色 Hex 输入框文字居中 */
+  html|input[type="text"][id$="translationColorHex"] {
+    text-align: center;
+    font-family: monospace;
+  }
+  /* 注释行（灰色小字，与控件左对齐） */
+  .pref-hint {
+    color: GrayText;
+    font-size: 12px;
+    margin: 4px 0 0 126px;
+  }
 </html:style>
-<groupbox
+<vbox
   onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window });"
 >
 
-  <!-- ============ 双行标题设置 ============ -->
+  <!-- ============ 通用 ============ -->
   <groupbox>
-    <label><html:h3 data-l10n-id="pref-section-basic"></html:h3></label>
+    <label><html:h2 data-l10n-id="pref-section-basic"></html:h2></label>
 
-    <!-- 启用双行标题 -->
+    <!-- 启用双行标题显示 -->
     <checkbox
       id="zotero-prefpane-__addonRef__-enableDualTitle"
       preference="enableDualTitle"
@@ -88,6 +86,18 @@
       <label data-l10n-id="pref-gap-unit" style="margin-left: 4px" />
     </hbox>
 
+    <!-- 新条目自动翻译 -->
+    <checkbox
+      id="zotero-prefpane-__addonRef__-autoTranslate"
+      preference="autoTranslate"
+      data-l10n-id="pref-auto-translate"
+    />
+  </groupbox>
+
+  <!-- ============ 副标题 ============ -->
+  <groupbox>
+    <label><html:h2 data-l10n-id="pref-section-subtitle"></html:h2></label>
+
     <!-- 副标题字号（px） -->
     <hbox align="center">
       <label class="pref-label" data-l10n-id="pref-font-size" />
@@ -100,22 +110,6 @@
         style="width: 80px"
       />
       <label data-l10n-id="pref-font-size-unit" style="margin-left: 4px" />
-    </hbox>
-
-    <!-- 副标题颜色 -->
-    <hbox align="center">
-      <label class="pref-label" data-l10n-id="pref-font-color" />
-      <html:input
-        type="color"
-        id="zotero-prefpane-__addonRef__-translationColor"
-        style="width: 40px; height: 24px; padding: 0; border: none; cursor: pointer;"
-      />
-      <label
-        id="zotero-prefpane-__addonRef__-translationColorReset"
-        class="text-link"
-        data-l10n-id="pref-font-color-reset"
-        style="margin-left: 8px; cursor: pointer;"
-      ></label>
     </hbox>
 
     <!-- 副标题字重 -->
@@ -131,6 +125,56 @@
         </menupopup>
       </menulist>
     </hbox>
+
+    <!-- 副标题颜色（亮）：颜色框 + Hex 输入框 + 恢复默认按钮 -->
+    <hbox align="center">
+      <label class="pref-label" data-l10n-id="pref-font-color-light" />
+      <html:input
+        type="color"
+        id="zotero-prefpane-__addonRef__-translationColor"
+        style="width: 40px; height: 24px; padding: 0; border: none; cursor: pointer;"
+      />
+      <html:input
+        type="text"
+        id="zotero-prefpane-__addonRef__-translationColorHex"
+        placeholder="#6b6b6b"
+        style="width: 90px; margin-left: 6px;"
+      />
+      <button
+        id="zotero-prefpane-__addonRef__-translationColorReset"
+        data-l10n-id="pref-font-color-reset"
+        style="margin-left: 8px;"
+      />
+    </hbox>
+
+    <!-- 副标题颜色（暗）：颜色框 + Hex 输入框 + 恢复默认按钮 -->
+    <hbox align="center">
+      <label class="pref-label" data-l10n-id="pref-font-color-dark" />
+      <html:input
+        type="color"
+        id="zotero-prefpane-__addonRef__-translationColorDark"
+        style="width: 40px; height: 24px; padding: 0; border: none; cursor: pointer;"
+      />
+      <html:input
+        type="text"
+        id="zotero-prefpane-__addonRef__-translationColorDarkHex"
+        placeholder="#b9b9b9"
+        style="width: 90px; margin-left: 6px;"
+      />
+      <button
+        id="zotero-prefpane-__addonRef__-translationColorDarkReset"
+        data-l10n-id="pref-font-color-reset"
+        style="margin-left: 8px;"
+      />
+    </hbox>
+
+    <!-- 注释：亮暗颜色跟随 Zotero 主题切换 -->
+    <description class="pref-hint" data-l10n-id="pref-color-theme-hint" />
+  </groupbox>
+
+  <!-- ============ 条目行高 ============ -->
+  <groupbox>
+    <label><html:h2 data-l10n-id="pref-section-rowheight"></html:h2></label>
 
     <!-- 主条目行高倍率 -->
     <hbox align="center">
@@ -159,13 +203,6 @@
         </menupopup>
       </menulist>
     </hbox>
-
-    <!-- 自动翻译 -->
-    <checkbox
-      id="zotero-prefpane-__addonRef__-autoTranslate"
-      preference="autoTranslate"
-      data-l10n-id="pref-auto-translate"
-    />
   </groupbox>
 
   <!-- ============ 其他 ============ -->
@@ -175,4 +212,4 @@
       data-l10n-args='{"time": "__buildTime__","name": "__addonName__","version":"__buildVersion__"}'
     ></html:label>
   </groupbox>
-</groupbox>
+</vbox>

@@ -482,6 +482,15 @@ function injectTranslation(div: HTMLElement, item: Zotero.Item) {
     transSpan.style.color = '';
   }
 
+  // 暗色主题下的副标题颜色（跟随 Zotero 亮暗主题切换）
+  // 通过 CSS 变量 + @media (prefers-color-scheme: dark) 在暗色主题下覆盖亮色
+  const darkColor = String(getPref('translationColorDark') || '');
+  if (darkColor) {
+    transSpan.style.setProperty('--dual-title-dark-color', darkColor);
+  } else {
+    transSpan.style.removeProperty('--dual-title-dark-color');
+  }
+
   // 副标题字重（v0.1.7 新增）
   const fontWeight = String(getPref('subtitleFontWeight') || 'normal');
   transSpan.style.fontWeight = fontWeight;

@@ -86,10 +86,12 @@
     color: var(--accent-white) !important;
 }
 
-/* === 暗色主题适配 === */
+/* === 暗色主题适配（跟随 Zotero 亮暗主题切换） ===
+   优先使用用户设置的暗色标题颜色（--dual-title-dark-color），
+   未设置时回退 #aaa；!important 覆盖行内亮色，:not(.selected) 不影响选中态 */
 @media (prefers-color-scheme: dark) {
     #zotero-items-tree .row.dual-row-item:not(.selected) .cell.primary .dual-row-translation {
-        color: #aaa;
+        color: var(--dual-title-dark-color, #aaa) !important;
     }
 }
 

@@ -1,5 +1,7 @@
 # Dual Title — 偏好设置本地化 (简体中文)
-pref-section-basic = 双行标题设置
+pref-section-basic = 通用
+pref-section-subtitle = 副标题
+pref-section-rowheight = 条目行高
 pref-enable-dual-title =
     .label = 启用双行标题显示
 pref-display-mode = 标题内容：
@@ -20,8 +22,10 @@ pref-auto-translate =
     .label = 新条目自动翻译
 pref-font-size = 副标题字号：
 pref-font-size-unit = px
-pref-font-color = 副标题颜色：
+pref-font-color-light = 副标题颜色（亮）：
+pref-font-color-dark = 副标题颜色（暗）：
 pref-font-color-reset = 恢复默认
+pref-color-theme-hint = 亮暗标题颜色跟随Zotero亮暗主题切换
 pref-subtitle-font-weight = 副标题字重：
 pref-subtitle-font-weight-normal =
     .label = 常规

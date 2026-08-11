@@ -22,6 +22,8 @@ const DEFAULT_PREFS: Record<string, any> = {
   translationGap: 2,
   rowHeightMultiplier: "2",
   autoTranslate: true,
+  translationColor: "#6b6b6b",
+  translationColorDark: "#b9b9b9",
 };
 
 let _prefObserverRegistered = false;
@@ -105,6 +107,21 @@ function ensureDefaultPrefs() {
       // 静默处理
     }
   }
+  // 迁移：旧版本颜色偏好为空字符串（使用 CSS 默认）→ 新默认色
+  const colorDefaults: [string, string][] = [
+    ["translationColor", "#6b6b6b"],
+    ["translationColorDark", "#b9b9b9"],
+  ];
+  for (const [key, def] of colorDefaults) {
+    try {
+      const fullKey = `${prefix}.${key}`;
+      if (Zotero.Prefs.get(fullKey, true) === "") {
+        Zotero.Prefs.set(fullKey, def, true);
+      }
+    } catch (e) {
+      // 静默处理
+    }
+  }
 }
 
 /**
@@ -150,6 +167,7 @@ function registerPrefObserver() {
     "subtitleFontWeight",
     "translationFontSize",
     "translationColor",
+    "translationColorDark",
     "translationGap",
     "rowHeightMultiplier",
     "childRowHeightMode",
@@ -356,7 +374,6 @@ function bindPrefPaneUI(win: Window | undefined) {
   // 的 getPrefType 检测到 INT 类型后用 setIntPref 截断小数
   const inputBindings = [
     { id: `zotero-prefpane-${ref}-translationFontSize`, key: "translationFontSize" },
-    { id: `zotero-prefpane-${ref}-translationColor`, key: "translationColor" },
     { id: `zotero-prefpane-${ref}-translationGap`, key: "translationGap" },
     { id: `zotero-prefpane-${ref}-rowHeightMultiplier`, key: "rowHeightMultiplier" },
   ];
@@ -381,10 +398,6 @@ function bindPrefPaneUI(win: Window | undefined) {
             inp.value = '2';
           }
         }
-      } else if (key === 'translationColor') {
-        // 颜色选择器：空值（使用 CSS 默认）时显示灰色 #808080，但存储仍为空
-        const stored = String(Zotero.Prefs.get(fullKey, true) ?? '');
-        inp.value = stored || '#808080';
       } else {
         inp.value = String(Zotero.Prefs.get(fullKey, true) ?? '');
       }
@@ -407,20 +420,87 @@ function bindPrefPaneUI(win: Window | undefined) {
     });
   }
 
-  // —— 翻译颜色「恢复默认」按钮 ——
-  const resetBtn = doc.getElementById(`zotero-prefpane-${ref}-translationColorReset`);
-  const colorInput = doc.getElementById(`zotero-prefpane-${ref}-translationColor`) as HTMLInputElement | null;
-  if (resetBtn && colorInput) {
-    resetBtn.addEventListener("click", () => {
-      try {
-        // 清除偏好（空 = 使用 CSS 默认色）
-        Zotero.Prefs.set(`${prefix}.translationColor`, "", true);
-        colorInput.value = "#808080";
-        Zotero.log("[DualTitle] translationColor reset to default");
-        try { refresh(); } catch (e) {}
-      } catch (e) {
-        Zotero.log("[DualTitle] color reset error: " + e);
+  // —— 副标题颜色（亮/暗）：颜色框 + Hex 输入框双向同步（参考 zotero-hover-translate-eudic） ——
+  // 亮色: translationColor（默认 #6b6b6b）;暗色: translationColorDark（默认 #b9b9b9）
+  bindColorRow(doc, ref, prefix, "translationColor", "#6b6b6b");
+  bindColorRow(doc, ref, prefix, "translationColorDark", "#b9b9b9");
+}
+
+/**
+ * 绑定一组颜色控件（颜色框 + Hex 输入框 + 恢复默认按钮）与偏好双向同步
+ * @param suffix 偏好键后缀（如 translationColor / translationColorDark）
+ * @param defaultColor 恢复默认时使用的颜色
+ */
+function bindColorRow(
+  doc: Document,
+  ref: string,
+  prefix: string,
+  suffix: string,
+  defaultColor: string,
+) {
+  const picker = doc.getElementById(`zotero-prefpane-${ref}-${suffix}`) as HTMLInputElement | null;
+  const hexInput = doc.getElementById(`zotero-prefpane-${ref}-${suffix}Hex`) as HTMLInputElement | null;
+  const resetBtn = doc.getElementById(`zotero-prefpane-${ref}-${suffix}Reset`) as any;
+  if (!picker) return;
+  const fullKey = `${prefix}.${suffix}`;
+  // 从偏好读取当前颜色并同步到颜色框与 Hex 输入框
+  const syncFromPref = () => {
+    let stored = '';
+    try { stored = String(Zotero.Prefs.get(fullKey, true) ?? ''); } catch (e) {}
+    const m = stored.trim().match(/^#?([0-9a-fA-F]{6})$/);
+    if (m) {
+      const hex = '#' + m[1].toLowerCase();
+      picker.value = hex;
+      if (hexInput) hexInput.value = hex;
+    } else {
+      // 空值或非 hex 值：回退到默认色（若为空则写入默认色偏好）
+      if (!stored.trim()) {
+        try { Zotero.Prefs.set(fullKey, defaultColor, true); } catch (e) {}
       }
+      picker.value = defaultColor;
+      if (hexInput) hexInput.value = defaultColor;
+    }
+  };
+  // 将控件当前值规范化后写入偏好（非法输入不写入，控件复位）
+  const syncToPref = () => {
+    const raw = String(hexInput?.value ?? '').trim();
+    const m = raw.match(/^#?([0-9a-fA-F]{6})$/);
+    if (m) {
+      const hex = '#' + m[1].toLowerCase();
+      picker.value = hex;
+      if (hexInput && hexInput.value !== hex) hexInput.value = hex;
+      try { Zotero.Prefs.set(fullKey, hex, true); } catch (e) {}
+    } else {
+      syncFromPref();
+    }
+    try { setRowHeight(); } catch (e) {}
+    try { refresh(); } catch (e) {}
+  };
+  syncFromPref();
+  // 颜色框 → Hex 输入框 + 偏好（同时监听 input/change，确保所有选色路径都写入偏好）
+  const onPickerChange = () => {
+    const hex = picker.value || defaultColor;
+    if (hexInput) hexInput.value = hex;
+    try { Zotero.Prefs.set(fullKey, hex, true); } catch (e) {}
+    try { setRowHeight(); } catch (e) {}
+    try { refresh(); } catch (e) {}
+  };
+  picker.addEventListener("input", onPickerChange);
+  picker.addEventListener("change", onPickerChange);
+  // Hex 输入框 → 偏好 + 颜色框（支持 #ffe94f / ffe94f 格式）
+  if (hexInput) {
+    hexInput.addEventListener("input", syncToPref);
+    hexInput.addEventListener("change", syncToPref);
+  }
+  // 「恢复默认」按钮（恢复为默认色）
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      try { Zotero.Prefs.set(fullKey, defaultColor, true); } catch (e) {}
+      picker.value = defaultColor;
+      if (hexInput) hexInput.value = defaultColor;
+      Zotero.log(`[DualTitle] ${suffix} reset to ${defaultColor}`);
+      try { setRowHeight(); } catch (e) {}
+      try { refresh(); } catch (e) {}
     });
   }
 }

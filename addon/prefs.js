@@ -5,7 +5,10 @@ pref("displayMode", "original-translated");
 pref("titleOrder", "original-first");
 pref("subtitleFontWeight", "normal");
 pref("translationFontSize", 12);
-pref("translationColor", "");
+// 亮色主题下的副标题颜色（默认 #6b6b6b）
+pref("translationColor", "#6b6b6b");
+// 暗色主题下的副标题颜色（跟随 Zotero 亮暗主题切换，默认 #b9b9b9）
+pref("translationColorDark", "#b9b9b9");
 pref("translationGap", 2);
 pref("autoTranslate", true);
 // rowHeightMultiplier 以字符串类型注册，避免 Mozilla 偏好系统按 int 截断小数

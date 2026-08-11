@@ -13,6 +13,7 @@ declare namespace _ZoteroTypes {
       "subtitleFontWeight": string;
       "translationFontSize": number;
       "translationColor": string;
+      "translationColorDark": string;
       "translationGap": number;
       "autoTranslate": boolean;
       "rowHeightMultiplier": string;
