@@ -14,7 +14,8 @@
     "zotero": {
       "id": "__addonID__",
       "strict_min_version": "6.999",
-      "strict_max_version": "10.9.9"
+      "strict_max_version": "11.*",
+      "update_url": "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/release/update.json"
     }
   }
 }

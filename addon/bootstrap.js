@@ -52,21 +52,21 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
         try { oldVal = String(Services.prefs.getIntPref(rhmKey)); } catch (e) {}
         Services.prefs.clearUserPref(rhmKey);
         Services.prefs.setStringPref(rhmKey, oldVal);
-        Zotero.log("[DualTitle] Migrated rowHeightMultiplier from INT to STRING: " + oldVal);
+        Zotero.debug("[DualTitle] Migrated rowHeightMultiplier from INT to STRING: " + oldVal);
       } else if (prefType === 0) {
         // 未设置，创建为 STRING
         Services.prefs.setStringPref(rhmKey, "2");
-        Zotero.log("[DualTitle] Created rowHeightMultiplier as STRING: 2");
+        Zotero.debug("[DualTitle] Created rowHeightMultiplier as STRING: 2");
       }
     } catch (e) {
-      Zotero.log("[DualTitle] rowHeightMultiplier migration failed: " + e);
+      Zotero.debug("[DualTitle] rowHeightMultiplier migration failed: " + e);
     }
   } catch (e) {
-    Zotero.log("[DualTitle] prefs.js load failed: " + e);
+    Zotero.debug("[DualTitle] prefs.js load failed: " + e);
   }
 
   const ctx = {
-    rootURI,
+    rootURI, Zotero, Services, setTimeout, clearTimeout, Localization,
   };
   ctx._globalThis = ctx;
 
@@ -74,11 +74,19 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
     `${rootURI}content/scripts/__addonRef__.js`,
     ctx,
   );
-  Zotero.__addonInstance__.hooks.onStartup();
+  Zotero.__addonInstance__.hooks.onStartup(reason === APP_STARTUP);
 }
 
 async function onMainWindowLoad({ window }, reason) {
   Zotero.__addonInstance__?.hooks.onMainWindowLoad(window);
+}
+
+function onLibraryViewLoad({ window, libraryView }) {
+  Zotero.__addonInstance__?.hooks.onLibraryViewLoad(window, libraryView);
+}
+
+function onLibraryViewUnload({ window, libraryView }) {
+  Zotero.__addonInstance__?.hooks.onLibraryViewUnload(window, libraryView);
 }
 
 async function onMainWindowUnload({ window }, reason) {
@@ -101,7 +109,7 @@ function shutdown({ id, version, resourceURI, rootURI }, reason) {
     .getService(Components.interfaces.nsIStringBundleService)
     .flushBundles();
 
-  Cu.unload(`${rootURI}content/scripts/__addonRef__.js`);
+
 
   if (chromeHandle) {
     chromeHandle.destruct();

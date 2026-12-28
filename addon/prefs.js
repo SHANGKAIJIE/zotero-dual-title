@@ -11,6 +11,7 @@ pref("translationColor", "#6b6b6b");
 pref("translationColorDark", "#b9b9b9");
 pref("translationGap", 2);
 pref("autoTranslate", true);
+pref("startupTranslate", false);
 // rowHeightMultiplier 以字符串类型注册，避免 Mozilla 偏好系统按 int 截断小数
 pref("rowHeightMultiplier", "2");
 // childRowHeightMode: "follow"=跟随主条目, "keep"=保持不变

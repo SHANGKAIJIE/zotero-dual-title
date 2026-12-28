@@ -7,3 +7,5 @@ build
 tsconfig.tsbuildinfo
 .DS_Store
 logs
+.local-build/
+.npm-logs/

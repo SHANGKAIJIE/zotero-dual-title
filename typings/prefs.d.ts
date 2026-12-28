@@ -16,6 +16,7 @@ declare namespace _ZoteroTypes {
       "translationColorDark": string;
       "translationGap": number;
       "autoTranslate": boolean;
+      "startupTranslate": boolean;
       "rowHeightMultiplier": string;
       "childRowHeightMode": string;
     };

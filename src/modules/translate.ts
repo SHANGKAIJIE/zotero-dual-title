@@ -16,82 +16,42 @@ function hasPDFTranslate(): boolean {
   return typeof (Zotero as any).PDFTranslate?.api?.translate === 'function';
 }
 
-/**
- * 设置 extra 字段中的翻译
- * 直接操作 item.setField() 避免依赖 ztoolkit
- */
-function setExtraTranslation(item: Zotero.Item, key: string, value: string) {
-  const existingExtra = item.getField('extra') as string || '';
-  const lines = existingExtra ? existingExtra.split('\n') : [];
-  const normalizedKey = key.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
-  
-  let found = false;
-  const newLines = lines.map(line => {
-    const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):(.+)$/);
-    if (match) {
-      const lineKey = match[1].trim()
-        .replace(/([a-z])([A-Z])/g, '$1-$2')
-        .toLowerCase()
-        .replace(/[\s_]+/g, '-');
-      if (lineKey === normalizedKey) {
-        found = true;
-        // 保持原 key 格式不变，只替换值
-        return match[1].trim() + ': ' + value;
-      }
-    }
-    return line;
-  });
-
-  if (!found) {
-    // 与原格式保持一致，直接使用原始 camelCase key（无中划线转换）
-    // 例如 "titleTranslation" 而非 "title-Translation"（匹配 PDF Translate 格式）
-    const displayKey = key;
-    newLines.push(displayKey + ': ' + value);
-  }
-
-  item.setField('extra', newLines.join('\n'));
+// Only explicit failure messages qualify for replacement. Keep real translations,
+ // including titles that happen to contain words like "error" or "failure".
+const translationLine = /^\s*(title[\s_-]*translation|dual[\s_-]*row[\s_-]*translation)\s*[:：]\s*(.*)$/i;
+function failure(text: string) {
+  return /^(?:\[(?:PDF\s*Translate|Error|错误)\]\s*)?(?:翻译失败|翻譯失敗|翻译出错|翻译错误|translation failed|failed to translate|translation error|translate failed)(?:[!！.。]|[:：]\s*.*)?$/i.test(text.trim());
 }
 
-/**
- * 读取 extra 字段中的翻译
- */
-function getExtraTranslation(item: Zotero.Item, key: string): string | null {
-  // 方法1：Zotero 原生 extractExtraFields（如果可用）
-  try {
-    const fields = Zotero.Utilities.Internal.extractExtraFields(item.getField('extra') as string);
-    if (fields?.fields) {
-      for (const entry of fields.fields) {
-        if (Array.isArray(entry) && entry.length >= 2) {
-          const k = String(entry[0]);
-          const v = String(entry[1] || '');
-          const nk = k.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace(/[\s_]+/g, '-');
-          const nKey = key.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace(/[\s_]+/g, '-');
-          if (nk === nKey) return v;
-        }
-      }
-    }
-  } catch {}
-
-  // 方法2：直接文本解析
-  const extra = item.getField('extra') as string;
-  if (!extra) return null;
-
-  const lines = extra.split('\n');
-  const normalizedKey = key.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace(/[\s_]+/g, '-');
-
-  for (const line of lines) {
-    const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):\s*(.+)$/);
-    if (!match) continue;
-    const lineKey = match[1].trim()
-      .replace(/([a-z])([A-Z])/g, '$1-$2')
-      .toLowerCase()
-      .replace(/[\s_]+/g, '-');
-    if (lineKey === normalizedKey) return match[2].trim();
+export function getTranslationFromExtra(item: Zotero.Item, extra = String(item.getField("extra") || "")): string | null {
+  if (!extra || !/translation/i.test(extra)) return null;
+  let fallback: string | null = null;
+  for (const line of extra.split("\n")) {
+    const match = line.match(translationLine);
+    const value = match?.[2].trim();
+    if (!match || !value || failure(value)) continue;
+    if (/^title/i.test(match[1])) return value;
+    fallback ??= value;
   }
-  return null;
+  return fallback;
 }
 
-export async function translateTitle(item: Zotero.Item): Promise<string | null> {
+async function saveTranslation(item: Zotero.Item, value: string) {
+  const before = String(item.getField("extra") || "");
+  const lines = before ? before.split("\n") : [];
+  const index = lines.findIndex(line => translationLine.test(line));
+  if (index < 0) lines.push("titleTranslation: " + value);
+  else lines[index] = lines[index].match(translationLine)![1] + ": " + value;
+  const after = lines.join("\n");
+  item.setField("extra", after);
+  try { await item.saveTx(); }
+  catch (e) {
+    if (item.getField("extra") === after) item.setField("extra", before);
+    throw e;
+  }
+}
+
+export async function translateTitle(item: Zotero.Item, canSave?: () => boolean, stop?: Promise<null>): Promise<string | null> {
   if (!item.isRegularItem()) return null;
   const title = item.getField('title') as string;
   if (!title) return null;
@@ -105,17 +65,29 @@ export async function translateTitle(item: Zotero.Item): Promise<string | null> 
   let result: string | null = null;
   try {
     if (source === 'pdf-translate') {
-      result = await translateViaPDFT(item, title);
+      const request = translateViaPDFT(item, title);
+      if (stop) {
+        let timer: any;
+        const timeout = new Promise<null>(resolve => {
+          timer = setTimeout(() => resolve(null), 60000);
+        });
+        try { result = await Promise.race([request, stop, timeout]); }
+        finally { clearTimeout(timer); }
+      } else {
+        result = await request;
+      }
     }
   } catch (e: any) {
     Zotero.logError(new Error("[DualTitle] Translation failed: " + String(e?.message || e)));
     return null;
   }
 
-  if (result) {
-    setExtraTranslation(item, "titleTranslation", result);
-    await item.saveTx();
-  }
+  if (typeof result !== "string" || !result.trim()) return null;
+  result = result.replace(/[\r\n]+/g, " ").trim();
+  if (item.deleted || item.getField("title") !== title || getTranslationFromExtra(item) ||
+      (canSave && !canSave())) return null;
+  if (failure(result)) return null;
+  await saveTranslation(item, result);
   return result;
 }
 
@@ -149,17 +121,6 @@ async function translateBatchViaPDFT(items: Zotero.Item[]): Promise<void> {
   await (Zotero as any).PDFTranslate.hooks.onTranslateInBatch(tasks, {
     noDisplay: true, noCache: true,
   });
-}
-
-/**
- * 从 extra 字段读取翻译（优先 titleTranslation，回退 dualRowTranslation）
- */
-export function getTranslationFromExtra(item: Zotero.Item): string | null {
-  let trans = getExtraTranslation(item, "titleTranslation");
-  if (trans) return trans;
-  trans = getExtraTranslation(item, "dualRowTranslation");
-  if (trans) return trans;
-  return null;
 }
 
 export function isChinese(text: string): boolean {

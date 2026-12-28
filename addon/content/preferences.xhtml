@@ -93,6 +93,18 @@
       data-l10n-id="pref-auto-translate"
     />
   </groupbox>
+  <groupbox>
+    <label><html:h2 data-l10n-id="pref-batch-heading"></html:h2></label>
+    <checkbox id="zotero-prefpane-__addonRef__-startupTranslate"
+      preference="startupTranslate" data-l10n-id="pref-batch-startup"/>
+    <html:div data-l10n-id="pref-batch-hint" style="color: GrayText; line-height: 1.5; margin-bottom: 8px;"></html:div>
+    <hbox align="center">
+      <button id="dualtitle-batch-start" data-l10n-id="pref-batch-start"/>
+      <button id="dualtitle-batch-stop" data-l10n-id="pref-batch-stop" disabled="true"/>
+    </hbox>
+    <html:progress id="dualtitle-batch-progress" max="1" value="0" aria-labelledby="dualtitle-batch-status" style="width: 100%; margin: 8px 0 4px;"></html:progress>
+    <html:div id="dualtitle-batch-status" role="status" style="min-height: 1.5em; overflow-wrap: anywhere;"></html:div>
+  </groupbox>
 
   <!-- ============ 副标题 ============ -->
   <groupbox>

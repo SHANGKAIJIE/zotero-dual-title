@@ -5,8 +5,9 @@
  * 所有操作直接使用 Zotero 原生 API。
  */
 
+import { bindBatch, shutdownBatch, scheduleStartupBatch } from "./modules/batch";
 import { initLocale } from "./utils/locale";
-import { patch, unpatch, setDocument, refresh, setRowHeight } from "./modules/itemTreePatch";
+import { patch, unpatch, setDocument, refresh, attachLibrary, removeLibrary, removeWindow } from "./modules/itemTreePatch";
 import { registerMenu, unregisterMenu } from "./modules/menu";
 import { translateTitle, isChinese, getTranslationFromExtra } from "./modules/translate";
 
@@ -22,6 +23,7 @@ const DEFAULT_PREFS: Record<string, any> = {
   translationGap: 2,
   rowHeightMultiplier: "2",
   autoTranslate: true,
+  startupTranslate: false,
   translationColor: "#6b6b6b",
   translationColorDark: "#b9b9b9",
 };
@@ -29,10 +31,11 @@ const DEFAULT_PREFS: Record<string, any> = {
 let _prefObserverRegistered = false;
 let _prefObserverRefs: any[] = [];
 
-async function onStartup() {
-  Zotero.log("[DualTitle] onStartup: initializing...");
+async function onStartup(appStartup = false) {
+  const started = Date.now();
+  Zotero.debug("[DualTitle] onStartup: initializing...");
 
-  try { initLocale(); } catch (e) { Zotero.log("[DualTitle] Locale init failed: " + e); }
+  try { initLocale(); } catch (e) { Zotero.debug("[DualTitle] Locale init failed: " + e); }
 
   // 确保默认偏好已设置（双保险，bootstrap 已加载 prefs.js）
   ensureDefaultPrefs();
@@ -55,11 +58,17 @@ async function onStartup() {
     ]);
   } catch (e) {}
 
+  if (!addon.data.alive) return;
+  if (appStartup) scheduleStartupBatch(started);
+
   // 注入 CSS
-  const win = Zotero.getMainWindow();
-  if (win) {
+  // Enabling or updating an extension does not replay existing view events.
+  for (const win of Zotero.getMainWindows()) {
     registerStyleSheet(win);
     setDocument(win.document);
+    for (const library of (win as any).ZoteroPane?.libraryViews ?? []) {
+      if (library.loaded) attachLibrary(library);
+    }
   }
 
   // 注册偏好面板
@@ -69,26 +78,26 @@ async function onStartup() {
       src: `chrome://${addon.data.config.addonRef}/content/preferences.xhtml`,
       label: "Dual Title",
     });
-    Zotero.log("[DualTitle] Preferences registered");
+    Zotero.debug("[DualTitle] Preferences registered");
   } catch (e) {
-    Zotero.log("[DualTitle] Prefs registration failed: " + e);
+    Zotero.debug("[DualTitle] Prefs registration failed: " + e);
   }
 
   // 应用补丁
   try {
     patch();
   } catch (e) {
-    Zotero.log("[DualTitle] Patch failed: " + e);
+    Zotero.debug("[DualTitle] Patch failed: " + e);
   }
 
   // 注册右键菜单（暂时禁用，排查右键无响应问题）
   // try {
   //   registerMenu();
   // } catch (e) {
-  //   Zotero.log("[DualTitle] Menu registration failed: " + e);
+  //   Zotero.debug("[DualTitle] Menu registration failed: " + e);
   // }
 
-  Zotero.log("[DualTitle] Startup complete");
+  Zotero.debug("[DualTitle] Startup complete");
 }
 
 /**
@@ -142,12 +151,12 @@ function migrateLegacyDisplayMode() {
         dm === "translated-original" ? "original-translated" : "original-remark";
       Zotero.Prefs.set(`${prefix}.displayMode`, newDm, true);
       Zotero.Prefs.set(`${prefix}.titleOrder`, "subtitle-first", true);
-      Zotero.log(
+      Zotero.debug(
         `[DualTitle] Migrated displayMode: ${dm} → ${newDm} + titleOrder=subtitle-first`,
       );
     }
   } catch (e) {
-    Zotero.log("[DualTitle] migrateLegacyDisplayMode error: " + e);
+    Zotero.debug("[DualTitle] migrateLegacyDisplayMode error: " + e);
   }
 }
 
@@ -179,14 +188,13 @@ function registerPrefObserver() {
         `${prefix}.${key}`,
         () => {
           // 偏好变化：更新行高并刷新列表
-          try { setRowHeight(); } catch (e) {}
           try { refresh(); } catch (e) {}
         },
         true,
       );
       if (ref) _prefObserverRefs.push(ref);
     } catch (e) {
-      Zotero.log("[DualTitle] Pref observer register failed for " + key + ": " + e);
+      Zotero.debug("[DualTitle] Pref observer register failed for " + key + ": " + e);
     }
   }
 }
@@ -205,14 +213,14 @@ function registerStyleSheet(win: any) {
     // 避免重复注入
     if (doc.getElementById('dualtitle-styles')) return;
 
-    const link = doc.createElement('link');
+    const link = doc.createElementNS('http://www.w3.org/1999/xhtml', 'link') as HTMLLinkElement;
     link.id = 'dualtitle-styles';
     link.type = "text/css";
     link.rel = "stylesheet";
     link.href = `chrome://${addon.data.config.addonRef}/content/zoteroPane.css`;
     doc.documentElement?.appendChild(link);
   } catch (e) {
-    Zotero.log("[DualTitle] CSS injection failed: " + e);
+    Zotero.debug("[DualTitle] CSS injection failed: " + e);
   }
 }
 
@@ -227,24 +235,37 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
       `${addon.data.config.addonRef}-mainWindow.ftl`
     );
   } catch (e) {
-    Zotero.log("[DualTitle] FTL loading failed: " + e);
+    Zotero.debug("[DualTitle] FTL loading failed: " + e);
   }
 
   try { patch(); } catch (e) {}
 
-  Zotero.log("[DualTitle] Main window loaded");
+  Zotero.debug("[DualTitle] Main window loaded");
 }
 
-async function onMainWindowUnload(win: Window): Promise<void> {}
+function onLibraryViewLoad(win: Window, library: any) {
+  registerStyleSheet(win);
+  setDocument(win.document);
+  attachLibrary(library);
+}
+
+function onLibraryViewUnload(win: Window, library: any) {
+  removeLibrary(library);
+}
+
+function onMainWindowUnload(win: Window) {
+  removeWindow(win);
+}
 
 function onShutdown(): void {
+  shutdownBatch();
   unregisterPrefObserver();
   unregisterNotifier();
   // unregisterMenu(); // 菜单已禁用
   unpatch();
   addon.data.alive = false;
   delete (Zotero as any)[addon.data.config.addonInstance];
-  Zotero.log("[DualTitle] Shutdown complete");
+  Zotero.debug("[DualTitle] Shutdown complete");
 }
 
 // 跨版本 delay：Zotero 7 中 Zotero.Promise.delay 可用，Zotero 9 中已移除
@@ -275,12 +296,12 @@ async function onNotify(
         // 使用原生 setTimeout 兼容 Zotero 9
         delay(500).then(() => {
           translateTitle(item).catch((e: any) =>
-            Zotero.log("[DualTitle] translateTitle failed: " + e)
+            Zotero.debug("[DualTitle] translateTitle failed: " + e)
           );
         });
       }
     } catch (e) {
-      Zotero.log("[DualTitle] autoTranslate error: " + e);
+      Zotero.debug("[DualTitle] autoTranslate error: " + e);
     }
   }
 
@@ -298,12 +319,12 @@ async function onNotify(
  */
 function onPrefsEvent(type: string, data: { [key: string]: any }) {
   if (type === "load") {
+    if (data.window?.document) bindBatch(data.window.document);
     bindPrefPaneUI(data.window);
     return;
   }
   // 其他事件触发刷新
   try {
-    setRowHeight();
     refresh();
   } catch (e) {}
 }
@@ -338,7 +359,6 @@ function bindPrefPaneUI(win: Window | undefined) {
     cb.addEventListener("command", () => {
       // 仅触发 UI 刷新，偏好值已由 preference 属性自动管理
       if (key === "enableDualTitle") {
-        try { setRowHeight(); } catch (e) {}
         try { refresh(); } catch (e) {}
       }
     });
@@ -363,7 +383,6 @@ function bindPrefPaneUI(win: Window | undefined) {
     sel.addEventListener("command", () => {
       try {
         Zotero.Prefs.set(fullKey, sel.value, true);
-        try { setRowHeight(); } catch (e) {}
         try { refresh(); } catch (e) {}
       } catch (e) {}
     });
@@ -411,11 +430,10 @@ function bindPrefPaneUI(win: Window | undefined) {
         } else {
           Zotero.Prefs.set(fullKey, inp.value, true);
         }
-        Zotero.log("[DualTitle] Pref " + key + " = " + inp.value);
-        try { setRowHeight(); } catch (e) {}
+        Zotero.debug("[DualTitle] Pref " + key + " = " + inp.value);
         try { refresh(); } catch (e) {}
       } catch (e) {
-        Zotero.log("[DualTitle] input handler error: " + e);
+        Zotero.debug("[DualTitle] input handler error: " + e);
       }
     });
   }
@@ -473,7 +491,6 @@ function bindColorRow(
     } else {
       syncFromPref();
     }
-    try { setRowHeight(); } catch (e) {}
     try { refresh(); } catch (e) {}
   };
   syncFromPref();
@@ -482,7 +499,6 @@ function bindColorRow(
     const hex = picker.value || defaultColor;
     if (hexInput) hexInput.value = hex;
     try { Zotero.Prefs.set(fullKey, hex, true); } catch (e) {}
-    try { setRowHeight(); } catch (e) {}
     try { refresh(); } catch (e) {}
   };
   picker.addEventListener("input", onPickerChange);
@@ -498,8 +514,7 @@ function bindColorRow(
       try { Zotero.Prefs.set(fullKey, defaultColor, true); } catch (e) {}
       picker.value = defaultColor;
       if (hexInput) hexInput.value = defaultColor;
-      Zotero.log(`[DualTitle] ${suffix} reset to ${defaultColor}`);
-      try { setRowHeight(); } catch (e) {}
+      Zotero.debug(`[DualTitle] ${suffix} reset to ${defaultColor}`);
       try { refresh(); } catch (e) {}
     });
   }
@@ -540,5 +555,5 @@ function unregisterNotifier() {
 
 export default {
   onStartup, onShutdown, onMainWindowLoad, onMainWindowUnload,
-  onNotify, onPrefsEvent, onShortcuts,
+  onLibraryViewLoad, onLibraryViewUnload, onNotify, onPrefsEvent, onShortcuts,
 };

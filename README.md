@@ -1,8 +1,8 @@
 # Dual Title
 
-![Zotero 7+](https://img.shields.io/badge/Zotero-7%2F8%2F9-green)
+![Zotero 7+](https://img.shields.io/badge/Zotero-11-green)
 ![License](https://img.shields.io/badge/License-AGPL--3.0-blue)
-![Version](https://img.shields.io/badge/Version-0.1.8-blue)
+![Version](https://img.shields.io/badge/Version-0.1.15-blue)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 在 Zotero 条目列表中将翻译标题显示为第二行，无需额外列。
@@ -36,7 +36,7 @@
 
 ### 从 Release 安装
 
-1. 下载最新版本的 `dual-title.xpi`
+1. 从 Releases 的 Assets 下载 `.xpi` 安装包
 2. 打开 Zotero → 工具 → 附加组件
 3. 将 xpi 文件拖拽到附加组件窗口
 4. 重启 Zotero
@@ -54,12 +54,29 @@ npm run build
 
 ### 依赖
 
-- **Zotero 7 / 8 / 9** (基于 Firefox ESR 115 / 128 / 140)
+- **Zotero 11**（本次适配版本，旧版未回归测试）
 - **[Zotero PDF Translate](https://github.com/windingwind/zotero-pdf-translate) 2.x+**（推荐，用于自动翻译标题）
 
 ## 配置
 
-打开 Zotero → 编辑 → 设置 → Dual Title。设置面板分为「通用」「副标题」「条目行高」三个分组：
+打开 Zotero → 编辑 → 设置 → Dual Title。语言字段为 zh、zh-CN、zh-TW 等中文代码的条目只显示单行原标题。将下属条目行高设为「保持不变」可让 PDF 使用单行高度。
+
+### 批量翻译标题
+
+- 「一键翻译所有标题」处理当前可编辑文库的全部分类，跳过中文、已有有效译名的条目、附件和笔记。
+- 可选的启动补译默认关闭。开启后，每次启动约一分钟后检查一次个人文库，重试缺失译名和明确的翻译失败提示。
+- 标题会发送到 PDF Translate 配置的服务，可能消耗服务额度。进度条显示完成比例，停止后保留已保存的译名。
+
+### 本地构建与验证
+
+安装 Node.js、npm 和 Python 3 后，在项目根目录执行以下命令。构建产物保存在 `.local-build/`。
+
+```bash
+npm ci
+python build-local.py
+node tests/batch.cjs
+node tests/auto.cjs
+```
 
 ### 通用
 

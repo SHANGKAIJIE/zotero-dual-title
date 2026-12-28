@@ -9,20 +9,93 @@
     prefsPrefix: "extensions.zotero.dualtitle"
   };
 
-  // src/utils/locale.ts
-  var _l10n = null;
-  function initLocale() {
-    try {
-      _l10n = new Localization([`${config.addonRef}-addon.ftl`], true);
-      addon.data.locale = { current: _l10n };
-    } catch {
-      try {
-        const L10n = Zotero[Symbol.for("Localization")] || Localization;
-        _l10n = new L10n([`${config.addonRef}-addon.ftl`], true);
-        addon.data.locale = { current: _l10n };
-      } catch {
-      }
+  // src/modules/translate.ts
+  function detectSource() {
+    if (hasPDFTranslate()) return "pdf-translate";
+    return "none";
+  }
+  function hasPDFTranslate() {
+    return typeof Zotero.PDFTranslate?.api?.translate === "function";
+  }
+  var translationLine = /^\s*(title[\s_-]*translation|dual[\s_-]*row[\s_-]*translation)\s*[:：]\s*(.*)$/i;
+  function failure(text) {
+    return /^(?:\[(?:PDF\s*Translate|Error|错误)\]\s*)?(?:翻译失败|翻譯失敗|翻译出错|翻译错误|translation failed|failed to translate|translation error|translate failed)(?:[!！.。]|[:：]\s*.*)?$/i.test(text.trim());
+  }
+  function getTranslationFromExtra(item, extra = String(item.getField("extra") || "")) {
+    if (!extra || !/translation/i.test(extra)) return null;
+    let fallback = null;
+    for (const line of extra.split("\n")) {
+      const match = line.match(translationLine);
+      const value = match?.[2].trim();
+      if (!match || !value || failure(value)) continue;
+      if (/^title/i.test(match[1])) return value;
+      fallback ??= value;
     }
+    return fallback;
+  }
+  async function saveTranslation(item, value) {
+    const before = String(item.getField("extra") || "");
+    const lines = before ? before.split("\n") : [];
+    const index = lines.findIndex((line) => translationLine.test(line));
+    if (index < 0) lines.push("titleTranslation: " + value);
+    else lines[index] = lines[index].match(translationLine)[1] + ": " + value;
+    const after = lines.join("\n");
+    item.setField("extra", after);
+    try {
+      await item.saveTx();
+    } catch (e) {
+      if (item.getField("extra") === after) item.setField("extra", before);
+      throw e;
+    }
+  }
+  async function translateTitle(item, canSave, stop) {
+    if (!item.isRegularItem()) return null;
+    const title = item.getField("title");
+    if (!title) return null;
+    const existing = getTranslationFromExtra(item);
+    if (existing) return existing;
+    const source = detectSource();
+    if (source === "none") return null;
+    let result = null;
+    try {
+      if (source === "pdf-translate") {
+        const request = translateViaPDFT(item, title);
+        if (stop) {
+          let timer2;
+          const timeout = new Promise((resolve) => {
+            timer2 = setTimeout(() => resolve(null), 6e4);
+          });
+          try {
+            result = await Promise.race([request, stop, timeout]);
+          } finally {
+            clearTimeout(timer2);
+          }
+        } else {
+          result = await request;
+        }
+      }
+    } catch (e) {
+      Zotero.logError(new Error("[DualTitle] Translation failed: " + String(e?.message || e)));
+      return null;
+    }
+    if (typeof result !== "string" || !result.trim()) return null;
+    result = result.replace(/[\r\n]+/g, " ").trim();
+    if (item.deleted || item.getField("title") !== title || getTranslationFromExtra(item) || canSave && !canSave()) return null;
+    if (failure(result)) return null;
+    await saveTranslation(item, result);
+    return result;
+  }
+  async function translateViaPDFT(item, title) {
+    const task = await Zotero.PDFTranslate.api.translate(title, {
+      pluginID: "dualtitle@dual-title.zotero",
+      itemID: item.id
+    });
+    return task?.status === "success" ? task.result : null;
+  }
+  function isChinese(text) {
+    const cjkChars = text.match(/[\u4e00-\u9FFF\u3400-\u4DBF]/g);
+    if (!cjkChars) return false;
+    return cjkChars.length / text.length > 0.3;
   }
 
   // src/utils/prefs.ts
@@ -30,8 +103,11 @@
   var DEFAULT_VALUES = {
     enableDualTitle: true,
     displayMode: "original-translated",
+    titleOrder: "original-first",
+    subtitleFontWeight: "normal",
     translationFontSize: 12,
-    translationColor: "",
+    translationColor: "#6b6b6b",
+    translationColorDark: "#b9b9b9",
     translationGap: 2,
     rowHeightMultiplier: "2",
     childRowHeightMode: "keep",
@@ -63,248 +139,340 @@
   }
 
   // src/modules/itemTreePatch.ts
-  var _patched = false;
-  var _originalRowHeight = 0;
-  var _itemsView = null;
-  var _patchRetryCount = 0;
-  var MAX_PATCH_RETRY = 30;
-  function setDocument(_doc) {
+  var windows = /* @__PURE__ */ new Set();
+  var tables = /* @__PURE__ */ new Map();
+  var timer;
+  var refreshTimer;
+  var layoutTimer;
+  var idleDelay = 500;
+  function requestLayout() {
+    if (layoutTimer != null || refreshTimer != null) return;
+    layoutTimer = setTimeout(() => {
+      layoutTimer = void 0;
+      scan();
+    }, 16);
   }
-  function patch() {
-    if (_patched) return;
-    tryPatch();
+  var preferences = /* @__PURE__ */ new Map();
+  function getPref2(key) {
+    if (!preferences.has(key)) preferences.set(key, getPref(key));
+    return preferences.get(key);
   }
-  function tryPatch() {
-    if (_patched) return;
-    let itemsView = null;
+  function setDocument(doc) {
+    if (doc.defaultView) windows.add(doc.defaultView);
+  }
+  function isChineseLanguage(item) {
     try {
-      const win = Zotero.getMainWindow();
-      itemsView = win?.ZoteroPane?.itemsView;
-    } catch (e) {
+      const code = String(item.getField("language") || "").trim();
+      return /^(?:zh|zho|chi)(?:[-_][a-z0-9]+)*$/i.test(code);
+    } catch {
+      return false;
     }
-    if (!itemsView) {
-      if (_patchRetryCount++ < MAX_PATCH_RETRY) {
-        setTimeout(() => tryPatch(), 500);
-      }
-      return;
+  }
+  function attach(view, tree) {
+    const original = tree._renderItem;
+    const hadOwn = Object.prototype.hasOwnProperty.call(tree, "_renderItem");
+    let base = tree._rowHeight;
+    let applied = base;
+    let list;
+    let active = true;
+    let count = -1;
+    let custom = [];
+    let dirty = true;
+    let pending;
+    let generation = 0;
+    let compactRows = false;
+    let compactChildren = false;
+    function singleLine(item) {
+      if (!item || !compactRows) return false;
+      return item.isRegularItem?.() ? isChineseLanguage(item) : compactChildren;
     }
-    _itemsView = itemsView;
-    const tree = itemsView.tree;
-    if (!tree || typeof tree._renderItem !== "function") {
-      if (_patchRetryCount++ < MAX_PATCH_RETRY) {
-        setTimeout(() => tryPatch(), 500);
-      }
-      return;
-    }
-    const origIVRI = itemsView._renderItem;
-    itemsView._renderItem = function(index, selection, oldDiv, columns) {
-      return origIVRI.call(this, index, selection, oldDiv, columns);
-    };
-    const originalTreeRenderItem = tree._renderItem.bind(tree);
-    tree._renderItem = function(index, oldElem) {
-      const node = originalTreeRenderItem(index, oldElem);
+    let lastBase = base;
+    let rows;
+    let cursor = 0;
+    let result = [];
+    const provider = view.rowProvider;
+    const toggle = provider?.toggleOpenState;
+    const mutate = provider?._toggleOpenState;
+    const ownsToggle = provider && Object.prototype.hasOwnProperty.call(provider, "toggleOpenState");
+    const ownsMutate = provider && Object.prototype.hasOwnProperty.call(provider, "_toggleOpenState");
+    let interactive = false;
+    function publicToggle(...args) {
+      const previous = interactive;
+      interactive = true;
       try {
-        if (!_itemsView) return node;
-        const row = _itemsView.getRow(index);
-        const isRegular = row?.ref?.isRegularItem?.();
-        const childMode = String(getPref("childRowHeightMode") || "follow");
-        Zotero.log(`[DualTitle-DEBUG] renderItem idx=${index} regular=${!!isRegular} childMode=${childMode} origH=${_originalRowHeight} rowH=${tree._rowHeight} hasDualClass=${node.classList.contains("dual-row-item")}`);
-        ensureChildHeights();
-        if (isRegular) {
-          const pc = node.querySelector(".cell.primary");
-          if (pc) {
-            pc.style.paddingTop = "";
-            pc.style.paddingBottom = "";
-          }
-          injectTranslation(node, row.ref);
-        } else {
-          node.style.removeProperty("height");
-          node.style.removeProperty("overflow");
-          node.classList.remove("dual-title-child-row");
-          node.style.paddingTop = "";
-          node.style.paddingBottom = "";
-          if (childMode === "follow" && _originalRowHeight && tree._rowHeight > _originalRowHeight) {
-            const pc = node.querySelector(".cell.primary");
-            if (pc) {
-              const extra = tree._rowHeight - _originalRowHeight;
-              pc.style.paddingTop = `${Math.floor(extra / 2)}px`;
-              pc.style.paddingBottom = `${Math.ceil(extra / 2)}px`;
-            }
-          }
-          if (node.classList.contains("dual-row-item")) {
-            const primaryCell = node.querySelector(".cell.primary");
-            if (primaryCell) cleanupDualRowClasses(node, primaryCell);
-          }
+        return toggle.apply(this, args);
+      } finally {
+        interactive = previous;
+      }
+    }
+    function changeRows(index, ...args) {
+      const track = active && interactive && compactRows && !dirty && rows === provider._rows && count === view.rowCount && list === tree._jsWindow;
+      const value = mutate.call(this, index, ...args);
+      if (!track || count === view.rowCount) return value;
+      try {
+        const start = index + 1;
+        const delta = view.rowCount - count;
+        const removedEnd = start + Math.max(0, -delta);
+        const inserted = [];
+        for (let i = start; i < start + delta; i++) {
+          const item = view.getRow(i)?.ref;
+          if (singleLine(item)) inserted.push([i, base]);
         }
+        const adjust = (heights) => [
+          ...heights.filter(([i]) => i < start),
+          ...inserted,
+          ...heights.filter(([i]) => i >= removedEnd).map(([i, h]) => [i + delta, h])
+        ];
+        custom = adjust(custom);
+        if (pending != null && start <= cursor) {
+          result = adjust(result);
+          cursor = Math.max(start, cursor + delta);
+        }
+        count = view.rowCount;
+        tree.updateCustomRowHeights(custom);
       } catch (e) {
-        Zotero.log("[DualTitle] renderItem error: " + e);
+        dirty = true;
+        Zotero.debug("[DualTitle] toggle: " + e);
+      }
+      return value;
+    }
+    if (typeof toggle === "function" && typeof mutate === "function" && typeof tree.updateCustomRowHeights === "function") {
+      provider.toggleOpenState = publicToggle;
+      provider._toggleOpenState = changeRows;
+    }
+    function cancelWork() {
+      generation++;
+      if (pending != null) clearTimeout(pending);
+      pending = void 0;
+    }
+    function render(index, old) {
+      const node = original.call(tree, index, old);
+      if (!active || !node) return node;
+      try {
+        node.classList.remove("dual-row-item");
+        if (!compactRows) return node;
+        const item = view.getRow(index)?.ref;
+        const compact = singleLine(item);
+        if (!compact && item?.isRegularItem?.()) injectTranslation(node, item);
+        if (pending == null && !!tree._customRowHeightMap?.[index] !== compact) dirty = true;
+        if (dirty || tree._rowHeight !== applied || tree._jsWindow !== list || count !== view.rowCount || rows !== view.rowProvider?._rows) requestLayout();
+      } catch (e) {
+        Zotero.debug("[DualTitle] row: " + e);
       }
       return node;
-    };
-    setRowHeight();
-    _patched = true;
-    Zotero.log("[DualTitle] Patched VirtualizedTable._renderItem");
-    ensureChildHeights();
-    scheduleDelayedRefresh();
-  }
-  function scheduleDelayedRefresh() {
-    let tries = 0;
-    let triggered = false;
-    const attempt = async () => {
-      if (triggered) return;
-      try {
-        if (_itemsView && _itemsView.rowCount > 0) {
-          triggered = true;
-          Zotero.log(`[DualTitle] Delayed refresh at try ${tries}: ${_itemsView.rowCount} rows`);
-          try {
-            await _itemsView.refresh?.();
-          } catch (e) {
+    }
+    const bound = render.bind(tree);
+    tree._renderItem = render;
+    function sync(force = false) {
+      const next = tree._jsWindow;
+      if (!next || !active) return;
+      const enabled = getPref2("enableDualTitle") !== false;
+      const keepChildren = enabled && getPref2("childRowHeightMode") === "keep";
+      const currentRows = view.rowProvider?._rows;
+      const changed = next !== list || tree._rowHeight !== applied || next.itemHeight !== applied;
+      const rebuild = enabled !== compactRows || keepChildren !== compactChildren || enabled && (dirty || count !== view.rowCount || rows !== currentRows || next !== list);
+      if (!force && !changed && !rebuild && (!enabled || next.customRowHeights === custom)) return;
+      if (tree._rowHeight !== applied && tree._rowHeight > 10) base = tree._rowHeight;
+      const mult = Number(getPref2("rowHeightMultiplier"));
+      applied = enabled ? Math.round(base * (mult >= 1 && mult <= 5 ? mult : 2)) : base;
+      tree._rowHeight = applied;
+      count = view.rowCount;
+      rows = currentRows;
+      compactRows = enabled;
+      compactChildren = keepChildren;
+      list = next;
+      dirty = false;
+      if (rebuild || base !== lastBase) {
+        cancelWork();
+        lastBase = base;
+        const token = generation;
+        result = [];
+        cursor = 0;
+        const collect = (end) => {
+          for (; cursor < end; cursor++) {
+            const item = view.getRow(cursor)?.ref;
+            if (singleLine(item)) result.push([cursor, base]);
           }
-          ensureChildHeights();
-          forceRerender();
-          return;
-        }
-      } catch (e) {
-        Zotero.log("[DualTitle] scheduleDelayedRefresh error: " + e);
-      }
-      if (++tries < 30) {
-        setTimeout(attempt, 500);
-      }
-    };
-    setTimeout(attempt, 300);
-  }
-  function setRowHeight() {
-    if (!_itemsView) return;
-    try {
-      const tree = _itemsView.tree;
-      if (!tree) return;
-      const enableDual = getPref("enableDualTitle") !== false;
-      const childMode = String(getPref("childRowHeightMode") || "follow");
-      Zotero.log(`[DualTitle-DEBUG] setRowHeight: enableDual=${enableDual} origH=${_originalRowHeight} treeH=${tree._rowHeight} childMode=${childMode}`);
-      if (!enableDual) {
-        if (_originalRowHeight && _originalRowHeight > 10) {
-          tree._rowHeight = _originalRowHeight;
-          if (tree._jsWindow) {
-            try {
-              const opts = tree._getWindowedListOptions();
-              opts.itemHeight = _originalRowHeight;
-              tree._jsWindow.update(opts);
-            } catch (e) {
-              tree._jsWindow.update({ itemHeight: _originalRowHeight });
+        };
+        if (enabled) collect(Math.min(count, 64));
+        custom = result.slice();
+        if (enabled && cursor < count) {
+          const step = () => {
+            if (!active || token !== generation) return;
+            pending = void 0;
+            if (tree._jsWindow !== next || view.rowCount !== count || view.rowProvider?._rows !== rows) {
+              dirty = true;
+              return;
             }
-            tree._jsWindow.invalidate();
-          }
+            try {
+              const start = Date.now();
+              const limit = Math.min(count, cursor + 2048);
+              do {
+                collect(Math.min(limit, cursor + 128));
+              } while (cursor < limit && Date.now() - start < 4);
+              if (cursor < count) {
+                pending = setTimeout(step, 8);
+                return;
+              }
+              if (result.length === custom.length && result.every(([i], k) => i === custom[k][0])) return;
+              let firstChange = 0;
+              while (firstChange < custom.length && firstChange < result.length && custom[firstChange][0] === result[firstChange][0]) firstChange++;
+              const affected = Math.min(
+                custom[firstChange]?.[0] ?? Infinity,
+                result[firstChange]?.[0] ?? Infinity
+              );
+              custom = result;
+              tree.updateCustomRowHeights?.(custom);
+              next.update();
+              const mounted = next._renderedRows;
+              if (!mounted?.size || typeof mounted.keys !== "function" || Array.from(mounted.keys()).some((i) => i >= affected)) {
+                next.invalidate();
+              }
+            } catch (e) {
+              Zotero.debug("[DualTitle] heights: " + e);
+            }
+          };
+          pending = setTimeout(step, 24);
         }
+      }
+      if (next.customRowHeights !== custom && (enabled || next.customRowHeights?.length)) {
+        tree.updateCustomRowHeights?.(custom);
+      }
+      next.update({ itemHeight: applied, renderItem: tree._renderItem === render ? bound : tree._renderItem.bind(tree) });
+      next.invalidate();
+      idleDelay = 500;
+    }
+    const bindings = [view.onRefresh, view.onRowCountChange].filter((event) => typeof event?.addListener === "function" && typeof event.removeListener === "function");
+    const onViewChange = () => {
+      if (active) requestLayout();
+    };
+    for (const event of bindings) {
+      try {
+        event.addListener(onViewChange);
+      } catch (e) {
+        Zotero.debug("[DualTitle] listener: " + e);
+      }
+    }
+    function detach() {
+      for (const event of bindings) {
         try {
-          tree.updateCustomRowHeights?.([]);
+          event.removeListener(onViewChange);
         } catch {
         }
-        return;
       }
-      if ((!_originalRowHeight || _originalRowHeight <= 10) && tree._rowHeight && tree._rowHeight > 10) {
-        _originalRowHeight = tree._rowHeight;
-        Zotero.log("[DualTitle] Captured originalRowHeight=" + _originalRowHeight);
+      cancelWork();
+      active = false;
+      if (provider?.toggleOpenState === publicToggle) {
+        if (ownsToggle) provider.toggleOpenState = toggle;
+        else delete provider.toggleOpenState;
       }
-      if (_originalRowHeight && _originalRowHeight > 10) {
-        let mult = parseFloat(String(getPref("rowHeightMultiplier") || "2"));
-        if (isNaN(mult) || mult < 1 || mult > 5) mult = 2;
-        const newHeight = Math.max(Math.round(_originalRowHeight * mult), _originalRowHeight);
-        Zotero.log(`[DualTitle-DEBUG] setRowHeight: orig=${_originalRowHeight} mult=${mult} new=${newHeight} old=${tree._rowHeight}`);
-        if (tree._rowHeight !== newHeight) {
-          tree._rowHeight = newHeight;
-          Zotero.log("[DualTitle] RowHeight: base=" + _originalRowHeight + " mult=" + mult + " result=" + tree._rowHeight);
-        }
-        ensureChildHeights();
-        forceRerender();
+      if (provider?._toggleOpenState === changeRows) {
+        if (ownsMutate) provider._toggleOpenState = mutate;
+        else delete provider._toggleOpenState;
       }
-    } catch (e) {
-      Zotero.log("[DualTitle] setRowHeight error: " + e);
+      if (tree._renderItem === render) {
+        if (hadOwn) tree._renderItem = original;
+        else delete tree._renderItem;
+      }
+      if (!tree._jsWindow) return;
+      if (tree._rowHeight === applied) tree._rowHeight = base;
+      tree.updateCustomRowHeights?.(tree.props?.customRowHeights ?? []);
+      tree._jsWindow.update({ itemHeight: tree._rowHeight, renderItem: tree._renderItem.bind(tree) });
+      tree._jsWindow.invalidate();
     }
+    return { sync, detach };
+  }
+  var unloaded = /* @__PURE__ */ new WeakSet();
+  var libraryTrees = /* @__PURE__ */ new WeakMap();
+  function release(tree) {
+    const state = tables.get(tree);
+    tables.delete(tree);
+    try {
+      state?.detach();
+    } catch (e) {
+      Zotero.debug("[DualTitle] detach: " + e);
+    }
+  }
+  function removeWindow(win) {
+    windows.delete(win);
+    win.document.getElementById("dualtitle-styles")?.remove();
+  }
+  function removeLibrary(library2) {
+    unloaded.add(library2);
+    release(libraryTrees.get(library2));
+    libraryTrees.delete(library2);
+  }
+  function connect(library2, force) {
+    if (!library2 || unloaded.has(library2)) return;
+    const view = library2.itemsView;
+    const tree = view?.tree;
+    if (!tree?._jsWindow || !tree._renderItem || !tree._rowHeight) return;
+    const previous = libraryTrees.get(library2);
+    if (previous && previous !== tree) release(previous);
+    libraryTrees.set(library2, tree);
+    try {
+      if (!tables.has(tree)) tables.set(tree, attach(view, tree));
+      tables.get(tree).sync(force);
+    } catch (e) {
+      Zotero.debug("[DualTitle] table: " + e);
+    }
+    return tree;
+  }
+  function attachLibrary(library2) {
+    unloaded.delete(library2);
+    if (!connect(library2, false)) requestLayout();
+  }
+  function scan(force = false) {
+    const seen = /* @__PURE__ */ new Set();
+    let waiting = false;
+    for (const win of windows) {
+      if (win.closed) {
+        windows.delete(win);
+        continue;
+      }
+      const pane = win.ZoteroPane;
+      for (const library2 of pane?.libraryViews ?? [pane]) {
+        if (library2?.loaded === false) continue;
+        const tree = connect(library2, force);
+        if (tree) seen.add(tree);
+        else if (library2) waiting = true;
+      }
+    }
+    for (const tree of tables.keys()) if (!seen.has(tree)) release(tree);
+    if (waiting) idleDelay = 500;
+  }
+  function patch() {
+    if (timer != null) return;
+    function check() {
+      try {
+        scan();
+      } finally {
+        timer = setTimeout(check, idleDelay);
+        idleDelay = Math.min(4e3, idleDelay * 2);
+      }
+    }
+    check();
   }
   function unpatch() {
-    _itemsView = null;
-    _patched = false;
-    _patchRetryCount = 0;
-    _originalRowHeight = 0;
+    if (timer != null) clearTimeout(timer);
+    timer = void 0;
+    idleDelay = 500;
+    if (layoutTimer != null) clearTimeout(layoutTimer);
+    layoutTimer = void 0;
+    if (refreshTimer != null) clearTimeout(refreshTimer);
+    refreshTimer = void 0;
+    preferences.clear();
+    for (const win of windows) win.document?.getElementById("dualtitle-styles")?.remove();
+    windows.clear();
+    scan();
   }
   function refresh() {
-    if (_itemsView) {
-      forceRerender();
-    }
-  }
-  function forceRerender() {
-    if (!_itemsView) return;
-    try {
-      const tree = _itemsView.tree;
-      if (!tree) return;
-      const sel = tree.selection;
-      const savedFocused = sel?.focused;
-      const savedSelectedSet = sel?.selected ? new Set(sel.selected) : null;
-      const origSuppressed = sel?.selectEventsSuppressed;
-      if (sel) sel.selectEventsSuppressed = true;
-      Zotero.log("[DualTitle] forceRerender");
-      if (tree._jsWindow && tree._rowHeight) {
-        try {
-          const opts = tree._getWindowedListOptions();
-          opts.itemHeight = tree._rowHeight;
-          delete opts.customRowHeights;
-          tree._jsWindow.update(opts);
-        } catch (e) {
-          tree._jsWindow.update({ itemHeight: tree._rowHeight });
-        }
-      }
-      if (typeof tree.invalidate === "function") tree.invalidate();
-      if (typeof tree.rerender === "function") tree.rerender();
-      if (tree._jsWindow) {
-        tree._jsWindow.invalidate();
-        try {
-          tree._jsWindow.render();
-        } catch (e) {
-        }
-      }
-      if (sel && savedFocused !== void 0) {
-        sel.focused = savedFocused;
-      }
-      if (sel) sel.selectEventsSuppressed = origSuppressed ?? false;
-    } catch (e) {
-      Zotero.log("[DualTitle] forceRerender error: " + e);
-    }
-  }
-  var _lastEnsureTime = 0;
-  function ensureChildHeights() {
-    if (!_itemsView || !_originalRowHeight) return;
-    const now = Date.now();
-    if (now - _lastEnsureTime < 100) return;
-    _lastEnsureTime = now;
-    try {
-      const tree = _itemsView.tree;
-      if (!tree) return;
-      const childMode = String(getPref("childRowHeightMode") || "follow");
-      if (childMode === "keep") {
-        const rowCount = _itemsView.rowCount ?? 0;
-        if (rowCount === 0) return;
-        const customHeights = [];
-        for (let i = 0; i < rowCount; i++) {
-          try {
-            const row = _itemsView.getRow(i);
-            if (row?.ref && !row.ref.isRegularItem?.()) {
-              customHeights.push([i, _originalRowHeight]);
-            }
-          } catch (e) {
-          }
-        }
-        if (typeof tree.updateCustomRowHeights === "function") {
-          tree.updateCustomRowHeights(customHeights);
-          Zotero.log(`[DualTitle-DEBUG] ensureChildHeights: keep, ${customHeights.length} child rows`);
-        }
-      } else {
-        if (typeof tree.updateCustomRowHeights === "function") {
-          tree.updateCustomRowHeights([]);
-        }
-      }
-    } catch (e) {
-      Zotero.log("[DualTitle-DEBUG] ensureChildHeights error: " + e);
-    }
+    preferences.clear();
+    if (refreshTimer != null) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = void 0;
+      scan(true);
+    }, 16);
   }
   function updateCellText(ct, text) {
     let textNode = null;
@@ -342,7 +510,6 @@
           const trans = getTranslation(item);
           const cleaned = stripAppendedTranslation(realTitle, trans);
           if (cleaned && cleaned !== realTitle) {
-            Zotero.log(`[DualTitle-DEBUG] cleanup \u6E05\u7406\u62FC\u63A5\u6C61\u67D3: len=${realTitle.length}->${cleaned.length}`);
             realTitle = cleaned;
           }
         } catch (e) {
@@ -367,32 +534,17 @@
     return Math.round(offset);
   }
   function injectTranslation(div, item) {
+    const dm = getPref2("displayMode");
+    if (dm === "original") return;
+    const isRemarkMode = dm === "original-remark";
+    const translation = isRemarkMode ? null : getTranslation(item);
+    const secondLineContent = isRemarkMode ? getRemark(item) : translation;
+    if (!secondLineContent) return;
     const primaryCell = div.querySelector(".cell.primary");
     if (!primaryCell) return;
-    const enableDual = getPref("enableDualTitle") !== false;
-    if (!enableDual) {
-      if (div.classList.contains("dual-row-item")) cleanupDualRowClasses(div, primaryCell, item);
-      return;
-    }
-    const translation = getTranslation(item);
-    const remark = getRemark(item);
-    const dm = String(getPref("displayMode") || "original-translated");
-    const showOriginalOnly = dm === "original";
+    const doc = div.ownerDocument;
+    const secondLineFirst = getPref2("titleOrder") === "subtitle-first";
     const showTranslatedOnly = dm === "translated";
-    const translationFirst = dm === "translated-original";
-    const isRemarkMode = dm === "original-remark" || dm === "remark-original";
-    const remarkFirst = dm === "remark-original";
-    const secondLineContent = isRemarkMode ? remark : translation;
-    const secondLineFirst = isRemarkMode ? remarkFirst : translationFirst;
-    const hasSecondLine = !!secondLineContent;
-    Zotero.log(`[DualTitle-DEBUG] injectTranslation: item="${String(item.getField("title")).substring(0, 50)}..." len=${item.getField("title").length} translation="${String(translation).substring(0, 30)}..." dm=${dm} hasSecond=${hasSecondLine}`);
-    if (!hasSecondLine && !div.classList.contains("dual-row-item")) return;
-    const doc = div.ownerDocument || Zotero.getMainWindow()?.document;
-    if (!doc) return;
-    if (showOriginalOnly || !hasSecondLine) {
-      cleanupDualRowClasses(div, primaryCell, item);
-      return;
-    }
     if (showTranslatedOnly) {
       cleanupDualRowClasses(div, primaryCell, item);
       const cellText = primaryCell.querySelector(".cell-text");
@@ -405,50 +557,20 @@
     primaryCell.classList.toggle("translation-first", secondLineFirst);
     let originalTitle = item.getField("title");
     if (originalTitle && secondLineContent && originalTitle.length > secondLineContent.length * 2) {
-      const transNormalized = getTranslation(item) || "";
+      const transNormalized = translation ?? getTranslation(item) ?? "";
       const cleaned = stripAppendedTranslation(originalTitle, transNormalized);
       if (cleaned && cleaned !== originalTitle) {
-        Zotero.log(`[DualTitle-DEBUG] \u6E05\u7406\u62FC\u63A5\u6C61\u67D3: len=${originalTitle.length}->${cleaned.length} "${cleaned.substring(0, 30)}..."`);
         originalTitle = cleaned;
       }
     }
-    const ct = Array.from(primaryCell.children).find((el) => el.classList.contains("cell-text"));
-    if (ct && originalTitle) {
+    const ct = primaryCell.querySelector(".cell-text");
+    if (ct && originalTitle && ct.textContent !== originalTitle && !ct.childElementCount) {
       updateCellText(ct, originalTitle);
     }
-    const oldCellTextInFirst = primaryCell.querySelector(".dual-row-first-line .cell-text");
-    if (oldCellTextInFirst && oldCellTextInFirst !== ct) {
-      oldCellTextInFirst.remove();
-    }
-    if (ct?.dataset.dualTitleOriginal) delete ct.dataset.dualTitleOriginal;
-    let firstLine = primaryCell.querySelector(".dual-row-first-line");
-    if (!firstLine) {
-      firstLine = doc.createElement("span");
-      firstLine.className = "dual-row-first-line";
-      primaryCell.insertBefore(firstLine, primaryCell.firstChild);
-    }
-    const firstLineElements = [];
-    const indent = primaryCell.querySelector(".cell-indent");
-    if (indent) firstLineElements.push(indent);
-    const twisty = primaryCell.querySelector(".twisty, .spacer-twisty");
-    if (twisty) firstLineElements.push(twisty);
-    const cellIcon = primaryCell.querySelector(".cell-icon, .icon-item-type");
-    if (cellIcon) firstLineElements.push(cellIcon);
-    const colorSwatch = primaryCell.querySelector(".colored-tag-swatches");
-    if (colorSwatch) firstLineElements.push(colorSwatch);
-    const emojiSwatches = Array.from(primaryCell.children).filter(
-      (el) => !!el.classList && el.classList.contains("tag-swatch") && el.classList.contains("emoji")
-    );
-    for (const es of emojiSwatches) firstLineElements.push(es);
-    const cellTextEl = Array.from(primaryCell.children).find((el) => el.classList.contains("cell-text"));
-    if (cellTextEl) {
-      firstLineElements.push(cellTextEl);
-      cellTextEl.style.position = "relative";
-    }
-    while (firstLine.firstChild) firstLine.removeChild(firstLine.firstChild);
-    for (const el of firstLineElements) {
-      firstLine.appendChild(el);
-    }
+    const firstLine = doc.createElement("span");
+    firstLine.className = "dual-row-first-line";
+    while (primaryCell.firstChild) firstLine.appendChild(primaryCell.firstChild);
+    primaryCell.appendChild(firstLine);
     const alignPadding = calcCellTextOffset(firstLine);
     let transSpan = primaryCell.querySelector(".dual-row-translation");
     if (!transSpan) {
@@ -458,16 +580,24 @@
     }
     transSpan.textContent = secondLineContent || "";
     transSpan.style.paddingLeft = `${alignPadding}px`;
-    let fontSize = parseFloat(String(getPref("translationFontSize") || "12"));
+    let fontSize = parseFloat(String(getPref2("translationFontSize") || "12"));
     if (isNaN(fontSize) || fontSize < 6 || fontSize > 32) fontSize = 12;
     transSpan.style.fontSize = `${fontSize}px`;
-    const color = String(getPref("translationColor") || "");
+    const color = String(getPref2("translationColor") || "");
     if (color) {
       transSpan.style.color = color;
     } else {
       transSpan.style.color = "";
     }
-    let gap = parseInt(String(getPref("translationGap") || "2"), 10);
+    const darkColor = String(getPref2("translationColorDark") || "");
+    if (darkColor) {
+      transSpan.style.setProperty("--dual-title-dark-color", darkColor);
+    } else {
+      transSpan.style.removeProperty("--dual-title-dark-color");
+    }
+    const fontWeight = String(getPref2("subtitleFontWeight") || "normal");
+    transSpan.style.fontWeight = fontWeight;
+    let gap = parseInt(String(getPref2("translationGap") || "2"), 10);
     if (isNaN(gap) || gap < 0 || gap > 40) gap = 2;
     if (secondLineFirst) {
       transSpan.style.marginTop = "0";
@@ -477,8 +607,16 @@
       transSpan.style.marginBottom = "0";
     }
   }
+  var renderedTranslations = /* @__PURE__ */ new WeakMap();
   function getTranslation(item) {
-    return getFieldFromExtra(item, ["title-translation", "dual-row-translation"]);
+    const extra = String(item.getField("extra") || "");
+    if (!extra) return null;
+    const cached = renderedTranslations.get(item);
+    if (cached?.extra === extra) return cached.value;
+    const value = getTranslationFromExtra(item, extra);
+    if (extra.length <= 4096) renderedTranslations.set(item, { extra, value });
+    else renderedTranslations.delete(item);
+    return value;
   }
   function getRemark(item) {
     return getFieldFromExtra(item, ["remark"]);
@@ -511,141 +649,230 @@
   function getFieldFromExtra(item, keys) {
     const extra = item.getField("extra");
     if (!extra) return null;
-    const normalizedKeys = keys.map(
-      (k) => k.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-")
-    );
     const lines = extra.split("\n");
     for (const line of lines) {
-      const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):\s*(.+)$/);
+      const match = line.trim().match(/^([a-zA-Z][a-zA-Z _-]+):\s*(.+)$/);
       if (!match) continue;
       const key = match[1].trim().replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-      if (normalizedKeys.includes(key)) {
+      if (keys.includes(key)) {
         return match[2].trim();
       }
     }
     return null;
   }
 
-  // src/modules/translate.ts
-  function detectSource() {
-    if (hasPDFTranslate()) return "pdf-translate";
-    return "none";
+  // src/modules/batch.ts
+  var startupTimer;
+  var automatic = false;
+  var startupKey = "extensions.zotero.dualtitle.startupTranslate";
+  function scheduleStartupBatch(started) {
+    if (startupTimer != null) return;
+    startupTimer = setTimeout(() => {
+      startupTimer = void 0;
+      if (Zotero.Prefs.get(startupKey, true) === true && !running) void run(true);
+    }, Math.max(0, 6e4 - (Date.now() - started)));
   }
-  function hasPDFTranslate() {
-    return typeof Zotero.PDFTranslate?.api?.translate === "function";
+  var panel;
+  var running = false;
+  var cancelled = false;
+  var stopRequest;
+  var total = 0;
+  var done = 0;
+  var saved = 0;
+  var failed = 0;
+  var skipped = 0;
+  var message = "";
+  var name = "";
+  var chinese = true;
+  var tr = (cn, en) => chinese ? cn : en;
+  var pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  function library() {
+    const pane = Zotero.getMainWindow()?.ZoteroPane;
+    const ids = pane?.getSelectedLibraryIDs?.();
+    return ids?.length === 1 ? Zotero.Libraries.get(ids[0]) : null;
   }
-  function setExtraTranslation(item, key, value) {
-    const existingExtra = item.getField("extra") || "";
-    const lines = existingExtra ? existingExtra.split("\n") : [];
-    const normalizedKey = key.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
-    let found = false;
-    const newLines = lines.map((line) => {
-      const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):(.+)$/);
-      if (match) {
-        const lineKey = match[1].trim().replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-        if (lineKey === normalizedKey) {
-          found = true;
-          return match[1].trim() + ": " + value;
-        }
-      }
-      return line;
-    });
-    if (!found) {
-      const displayKey = key;
-      newLines.push(displayKey + ": " + value);
-    }
-    item.setField("extra", newLines.join("\n"));
-  }
-  function getExtraTranslation(item, key) {
+  function draw() {
+    if (!panel) return;
     try {
-      const fields = Zotero.Utilities.Internal.extractExtraFields(item.getField("extra"));
-      if (fields?.fields) {
-        for (const entry of fields.fields) {
-          if (Array.isArray(entry) && entry.length >= 2) {
-            const k = String(entry[0]);
-            const v = String(entry[1] || "");
-            const nk = k.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-            const nKey = key.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-            if (nk === nKey) return v;
-          }
-        }
-      }
+      const get = (key) => panel.getElementById("dualtitle-batch-" + key);
+      const bar = get("progress");
+      if (!bar) return;
+      get("start").disabled = running;
+      get("stop").disabled = !running || cancelled;
+      bar.max = total || 1;
+      if (running && !total) bar.removeAttribute("value");
+      else bar.value = done;
+      const counts = tr(
+        "\u6210\u529F " + saved + " \xB7 \u5931\u8D25 " + failed + " \xB7 \u8DF3\u8FC7 " + skipped,
+        "Saved " + saved + " \xB7 Failed " + failed + " \xB7 Skipped " + skipped
+      );
+      const progress = total ? "  " + done + "/" + total + " (" + Math.floor(100 * done / total) + "%)" : "";
+      get("status").textContent = [name, message + progress, name ? counts : ""].filter(Boolean).join("  \xB7  ");
     } catch {
+      panel = void 0;
     }
-    const extra = item.getField("extra");
-    if (!extra) return null;
-    const lines = extra.split("\n");
-    const normalizedKey = key.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-    for (const line of lines) {
-      const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):\s*(.+)$/);
-      if (!match) continue;
-      const lineKey = match[1].trim().replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase().replace(/[\s_]+/g, "-");
-      if (lineKey === normalizedKey) return match[2].trim();
-    }
-    return null;
   }
-  async function translateTitle(item) {
-    if (!item.isRegularItem()) return null;
-    const title = item.getField("title");
-    if (!title) return null;
-    const existing = getTranslationFromExtra(item);
-    if (existing) return existing;
-    const source = detectSource();
-    if (source === "none") return null;
-    let result = null;
+  function eligible(item, id) {
+    if (!item || item.libraryID !== id || item.deleted || !item.isRegularItem() || isChineseLanguage(item) || item.isEditable?.() === false) return false;
+    const title = String(item.getField("title") || "").trim();
+    return !!title && !isChinese(title) && !getTranslationFromExtra(item);
+  }
+  async function run(auto = false) {
+    if (running) return;
+    running = true;
+    automatic = auto;
+    chinese = String(Zotero.locale || "zh").startsWith("zh");
+    cancelled = false;
+    total = done = saved = failed = skipped = 0;
+    name = "";
     try {
-      if (source === "pdf-translate") {
-        result = await translateViaPDFT(item, title);
+      const lib = auto ? Zotero.Libraries.get(Zotero.Libraries.userLibraryID) : library();
+      if (!lib || !lib.editable) {
+        message = tr("\u8BF7\u5728\u4E3B\u7A97\u53E3\u9009\u62E9\u4E00\u4E2A\u53EF\u7F16\u8F91\u7684\u6587\u5E93\u3002", "Select one editable library in Zotero.");
+        return;
       }
+      if (detectSource() === "none") {
+        message = tr("\u8BF7\u5148\u5B89\u88C5\u5E76\u542F\u7528 PDF Translate\u3002", "Install and enable PDF Translate first.");
+        return;
+      }
+      name = lib.name;
+      message = tr("\u6B63\u5728\u7B5B\u9009\u6807\u9898\u2026", "Scanning titles\u2026");
+      draw();
+      const id = lib.libraryID;
+      const ids = await Zotero.Items.getAll(id, true, false, true);
+      const queue = [];
+      for (let i = 0; i < ids.length && !cancelled; i += 100) {
+        if (auto && !Zotero.Prefs.get(startupKey, true)) {
+          cancelled = true;
+          break;
+        }
+        const items = await Zotero.Items.getAsync(ids.slice(i, i + 100));
+        for (const item of items) {
+          if (eligible(item, id)) queue.push(item.id);
+          else skipped++;
+        }
+        if (!cancelled) {
+          message = tr("\u6B63\u5728\u7B5B\u9009 ", "Scanning ") + Math.min(i + 100, ids.length) + "/" + ids.length;
+          draw();
+          await pause(0);
+        }
+      }
+      total = queue.length;
+      if (!cancelled) message = tr("\u6B63\u5728\u7FFB\u8BD1", "Translating");
+      draw();
+      for (const key of queue) {
+        if (auto && !Zotero.Prefs.get(startupKey, true)) cancelled = true;
+        if (cancelled) break;
+        try {
+          const item = Zotero.Items.get(key);
+          if (!eligible(item, id)) skipped++;
+          else {
+            const stop = new Promise((resolve) => {
+              stopRequest = () => resolve(null);
+            });
+            const result = await translateTitle(item, () => !cancelled && eligible(item, id), stop);
+            stopRequest = void 0;
+            if (result) saved++;
+            else if (cancelled) break;
+            else if (!eligible(item, id)) skipped++;
+            else failed++;
+          }
+        } catch {
+          failed++;
+        }
+        done++;
+        draw();
+        if (done < total && !cancelled) await pause(300);
+      }
+      message = cancelled ? tr("\u5DF2\u505C\u6B62", "Stopped") : !total ? tr("\u6CA1\u6709\u5F85\u7FFB\u8BD1\u7684\u6807\u9898", "No titles to translate") : tr("\u5DF2\u5B8C\u6210", "Finished");
     } catch (e) {
-      Zotero.logError(new Error("[DualTitle] Translation failed: " + String(e?.message || e)));
-      return null;
+      message = tr("\u6279\u91CF\u7FFB\u8BD1\u4E2D\u65AD\uFF0C\u8BF7\u68C0\u67E5\u6587\u5E93\u548C\u7FFB\u8BD1\u670D\u52A1\u3002", "Interrupted. Check the library and translation service.");
+      Zotero.debug("[DualTitle] batch: " + e);
+    } finally {
+      stopRequest = void 0;
+      running = false;
+      draw();
     }
-    if (result) {
-      setExtraTranslation(item, "titleTranslation", result);
-      await item.saveTx();
+  }
+  function bindBatch(doc) {
+    const start = doc.getElementById("dualtitle-batch-start");
+    const stop = doc.getElementById("dualtitle-batch-stop");
+    if (!start || !stop) return;
+    panel = doc;
+    chinese = !String(Zotero.locale || "zh").toLowerCase().startsWith("en");
+    if (!start.hasAttribute("data-bound")) {
+      const checkbox = doc.getElementById("zotero-prefpane-dualtitle-startupTranslate");
+      checkbox?.addEventListener("command", () => {
+        if (!checkbox.checked && running && automatic) {
+          cancelled = true;
+          stopRequest?.();
+        }
+      });
+      start.setAttribute("data-bound", "true");
+      start.addEventListener("command", () => void run());
+      stop.addEventListener("command", () => {
+        if (!running) return;
+        cancelled = true;
+        stopRequest?.();
+        message = tr("\u6B63\u5728\u505C\u6B62\u2026", "Stopping\u2026");
+        draw();
+      });
+      doc.defaultView?.addEventListener("unload", () => {
+        if (panel === doc) panel = void 0;
+      }, { once: true });
     }
-    return result;
+    draw();
   }
-  async function translateViaPDFT(item, title) {
-    const task = await Zotero.PDFTranslate.api.translate(title, {
-      pluginID: "dualtitle@dual-title.zotero",
-      itemID: item.id
-    });
-    return task?.status === "success" ? task.result : null;
+  function shutdownBatch() {
+    if (startupTimer != null) clearTimeout(startupTimer);
+    startupTimer = void 0;
+    cancelled = true;
+    stopRequest?.();
+    panel = void 0;
   }
-  function getTranslationFromExtra(item) {
-    let trans = getExtraTranslation(item, "titleTranslation");
-    if (trans) return trans;
-    trans = getExtraTranslation(item, "dualRowTranslation");
-    if (trans) return trans;
-    return null;
-  }
-  function isChinese(text) {
-    const cjkChars = text.match(/[\u4e00-\u9FFF\u3400-\u4DBF]/g);
-    if (!cjkChars) return false;
-    return cjkChars.length / text.length > 0.3;
+
+  // src/utils/locale.ts
+  var _l10n = null;
+  function initLocale() {
+    try {
+      _l10n = new Localization([`${config.addonRef}-addon.ftl`], true);
+      addon.data.locale = { current: _l10n };
+    } catch {
+      try {
+        const L10n = Zotero[Symbol.for("Localization")] || Localization;
+        _l10n = new L10n([`${config.addonRef}-addon.ftl`], true);
+        addon.data.locale = { current: _l10n };
+      } catch {
+      }
+    }
   }
 
   // src/hooks.ts
   var DEFAULT_PREFS = {
     enableDualTitle: true,
     displayMode: "original-translated",
+    titleOrder: "original-first",
+    subtitleFontWeight: "normal",
     translationFontSize: 12,
     translationGap: 2,
     rowHeightMultiplier: "2",
-    autoTranslate: true
+    autoTranslate: true,
+    startupTranslate: false,
+    translationColor: "#6b6b6b",
+    translationColorDark: "#b9b9b9"
   };
   var _prefObserverRegistered = false;
   var _prefObserverRefs = [];
-  async function onStartup() {
-    Zotero.log("[DualTitle] onStartup: initializing...");
+  async function onStartup(appStartup = false) {
+    const started = Date.now();
+    Zotero.debug("[DualTitle] onStartup: initializing...");
     try {
       initLocale();
     } catch (e) {
-      Zotero.log("[DualTitle] Locale init failed: " + e);
+      Zotero.debug("[DualTitle] Locale init failed: " + e);
     }
     ensureDefaultPrefs();
+    migrateLegacyDisplayMode();
     registerNotifier();
     registerPrefObserver();
     try {
@@ -656,10 +883,14 @@
       ]);
     } catch (e) {
     }
-    const win = Zotero.getMainWindow();
-    if (win) {
+    if (!addon.data.alive) return;
+    if (appStartup) scheduleStartupBatch(started);
+    for (const win of Zotero.getMainWindows()) {
       registerStyleSheet(win);
       setDocument(win.document);
+      for (const library2 of win.ZoteroPane?.libraryViews ?? []) {
+        if (library2.loaded) attachLibrary(library2);
+      }
     }
     try {
       Zotero.PreferencePanes.register({
@@ -667,16 +898,16 @@
         src: `chrome://${addon.data.config.addonRef}/content/preferences.xhtml`,
         label: "Dual Title"
       });
-      Zotero.log("[DualTitle] Preferences registered");
+      Zotero.debug("[DualTitle] Preferences registered");
     } catch (e) {
-      Zotero.log("[DualTitle] Prefs registration failed: " + e);
+      Zotero.debug("[DualTitle] Prefs registration failed: " + e);
     }
     try {
       patch();
     } catch (e) {
-      Zotero.log("[DualTitle] Patch failed: " + e);
+      Zotero.debug("[DualTitle] Patch failed: " + e);
     }
-    Zotero.log("[DualTitle] Startup complete");
+    Zotero.debug("[DualTitle] Startup complete");
   }
   function ensureDefaultPrefs() {
     const prefix = addon.data.config.prefsPrefix;
@@ -690,6 +921,35 @@
       } catch (e) {
       }
     }
+    const colorDefaults = [
+      ["translationColor", "#6b6b6b"],
+      ["translationColorDark", "#b9b9b9"]
+    ];
+    for (const [key, def] of colorDefaults) {
+      try {
+        const fullKey = `${prefix}.${key}`;
+        if (Zotero.Prefs.get(fullKey, true) === "") {
+          Zotero.Prefs.set(fullKey, def, true);
+        }
+      } catch (e) {
+      }
+    }
+  }
+  function migrateLegacyDisplayMode() {
+    const prefix = addon.data.config.prefsPrefix;
+    try {
+      const dm = String(Zotero.Prefs.get(`${prefix}.displayMode`, true) ?? "");
+      if (dm === "translated-original" || dm === "remark-original") {
+        const newDm = dm === "translated-original" ? "original-translated" : "original-remark";
+        Zotero.Prefs.set(`${prefix}.displayMode`, newDm, true);
+        Zotero.Prefs.set(`${prefix}.titleOrder`, "subtitle-first", true);
+        Zotero.debug(
+          `[DualTitle] Migrated displayMode: ${dm} \u2192 ${newDm} + titleOrder=subtitle-first`
+        );
+      }
+    } catch (e) {
+      Zotero.debug("[DualTitle] migrateLegacyDisplayMode error: " + e);
+    }
   }
   function registerPrefObserver() {
     if (_prefObserverRegistered) return;
@@ -698,8 +958,11 @@
     const watchedKeys = [
       "enableDualTitle",
       "displayMode",
+      "titleOrder",
+      "subtitleFontWeight",
       "translationFontSize",
       "translationColor",
+      "translationColorDark",
       "translationGap",
       "rowHeightMultiplier",
       "childRowHeightMode"
@@ -710,10 +973,6 @@
           `${prefix}.${key}`,
           () => {
             try {
-              setRowHeight();
-            } catch (e) {
-            }
-            try {
               refresh();
             } catch (e) {
             }
@@ -722,7 +981,7 @@
         );
         if (ref) _prefObserverRefs.push(ref);
       } catch (e) {
-        Zotero.log("[DualTitle] Pref observer register failed for " + key + ": " + e);
+        Zotero.debug("[DualTitle] Pref observer register failed for " + key + ": " + e);
       }
     }
   }
@@ -740,14 +999,14 @@
     try {
       const doc = win.document;
       if (doc.getElementById("dualtitle-styles")) return;
-      const link = doc.createElement("link");
+      const link = doc.createElementNS("http://www.w3.org/1999/xhtml", "link");
       link.id = "dualtitle-styles";
       link.type = "text/css";
       link.rel = "stylesheet";
       link.href = `chrome://${addon.data.config.addonRef}/content/zoteroPane.css`;
       doc.documentElement?.appendChild(link);
     } catch (e) {
-      Zotero.log("[DualTitle] CSS injection failed: " + e);
+      Zotero.debug("[DualTitle] CSS injection failed: " + e);
     }
   }
   async function onMainWindowLoad(win) {
@@ -758,23 +1017,33 @@
         `${addon.data.config.addonRef}-mainWindow.ftl`
       );
     } catch (e) {
-      Zotero.log("[DualTitle] FTL loading failed: " + e);
+      Zotero.debug("[DualTitle] FTL loading failed: " + e);
     }
     try {
       patch();
     } catch (e) {
     }
-    Zotero.log("[DualTitle] Main window loaded");
+    Zotero.debug("[DualTitle] Main window loaded");
   }
-  async function onMainWindowUnload(win) {
+  function onLibraryViewLoad(win, library2) {
+    registerStyleSheet(win);
+    setDocument(win.document);
+    attachLibrary(library2);
+  }
+  function onLibraryViewUnload(win, library2) {
+    removeLibrary(library2);
+  }
+  function onMainWindowUnload(win) {
+    removeWindow(win);
   }
   function onShutdown() {
+    shutdownBatch();
     unregisterPrefObserver();
     unregisterNotifier();
     unpatch();
     addon.data.alive = false;
     delete Zotero[addon.data.config.addonInstance];
-    Zotero.log("[DualTitle] Shutdown complete");
+    Zotero.debug("[DualTitle] Shutdown complete");
   }
   function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -795,22 +1064,22 @@
           if (getTranslationFromExtra(item)) continue;
           delay(500).then(() => {
             translateTitle(item).catch(
-              (e) => Zotero.log("[DualTitle] translateTitle failed: " + e)
+              (e) => Zotero.debug("[DualTitle] translateTitle failed: " + e)
             );
           });
         }
       } catch (e) {
-        Zotero.log("[DualTitle] autoTranslate error: " + e);
+        Zotero.debug("[DualTitle] autoTranslate error: " + e);
       }
     }
   }
   function onPrefsEvent(type, data) {
     if (type === "load") {
+      if (data.window?.document) bindBatch(data.window.document);
       bindPrefPaneUI(data.window);
       return;
     }
     try {
-      setRowHeight();
       refresh();
     } catch (e) {
     }
@@ -830,10 +1099,6 @@
       cb.addEventListener("command", () => {
         if (key === "enableDualTitle") {
           try {
-            setRowHeight();
-          } catch (e) {
-          }
-          try {
             refresh();
           } catch (e) {
           }
@@ -842,6 +1107,8 @@
     }
     const menulistBindings = [
       { id: `zotero-prefpane-${ref}-displayMode`, key: "displayMode" },
+      { id: `zotero-prefpane-${ref}-titleOrder`, key: "titleOrder" },
+      { id: `zotero-prefpane-${ref}-subtitleFontWeight`, key: "subtitleFontWeight" },
       { id: `zotero-prefpane-${ref}-childRowHeightMode`, key: "childRowHeightMode" }
     ];
     for (const { id, key } of menulistBindings) {
@@ -857,10 +1124,6 @@
         try {
           Zotero.Prefs.set(fullKey, sel.value, true);
           try {
-            setRowHeight();
-          } catch (e) {
-          }
-          try {
             refresh();
           } catch (e) {
           }
@@ -870,7 +1133,6 @@
     }
     const inputBindings = [
       { id: `zotero-prefpane-${ref}-translationFontSize`, key: "translationFontSize" },
-      { id: `zotero-prefpane-${ref}-translationColor`, key: "translationColor" },
       { id: `zotero-prefpane-${ref}-translationGap`, key: "translationGap" },
       { id: `zotero-prefpane-${ref}-rowHeightMultiplier`, key: "rowHeightMultiplier" }
     ];
@@ -892,9 +1154,6 @@
               inp.value = "2";
             }
           }
-        } else if (key === "translationColor") {
-          const stored = String(Zotero.Prefs.get(fullKey, true) ?? "");
-          inp.value = stored || "#808080";
         } else {
           inp.value = String(Zotero.Prefs.get(fullKey, true) ?? "");
         }
@@ -907,34 +1166,97 @@
           } else {
             Zotero.Prefs.set(fullKey, inp.value, true);
           }
-          Zotero.log("[DualTitle] Pref " + key + " = " + inp.value);
-          try {
-            setRowHeight();
-          } catch (e) {
-          }
+          Zotero.debug("[DualTitle] Pref " + key + " = " + inp.value);
           try {
             refresh();
           } catch (e) {
           }
         } catch (e) {
-          Zotero.log("[DualTitle] input handler error: " + e);
+          Zotero.debug("[DualTitle] input handler error: " + e);
         }
       });
     }
-    const resetBtn = doc.getElementById(`zotero-prefpane-${ref}-translationColorReset`);
-    const colorInput = doc.getElementById(`zotero-prefpane-${ref}-translationColor`);
-    if (resetBtn && colorInput) {
-      resetBtn.addEventListener("click", () => {
-        try {
-          Zotero.Prefs.set(`${prefix}.translationColor`, "", true);
-          colorInput.value = "#808080";
-          Zotero.log("[DualTitle] translationColor reset to default");
+    bindColorRow(doc, ref, prefix, "translationColor", "#6b6b6b");
+    bindColorRow(doc, ref, prefix, "translationColorDark", "#b9b9b9");
+  }
+  function bindColorRow(doc, ref, prefix, suffix, defaultColor) {
+    const picker = doc.getElementById(`zotero-prefpane-${ref}-${suffix}`);
+    const hexInput = doc.getElementById(`zotero-prefpane-${ref}-${suffix}Hex`);
+    const resetBtn = doc.getElementById(`zotero-prefpane-${ref}-${suffix}Reset`);
+    if (!picker) return;
+    const fullKey = `${prefix}.${suffix}`;
+    const syncFromPref = () => {
+      let stored = "";
+      try {
+        stored = String(Zotero.Prefs.get(fullKey, true) ?? "");
+      } catch (e) {
+      }
+      const m = stored.trim().match(/^#?([0-9a-fA-F]{6})$/);
+      if (m) {
+        const hex = "#" + m[1].toLowerCase();
+        picker.value = hex;
+        if (hexInput) hexInput.value = hex;
+      } else {
+        if (!stored.trim()) {
           try {
-            refresh();
+            Zotero.Prefs.set(fullKey, defaultColor, true);
           } catch (e) {
           }
+        }
+        picker.value = defaultColor;
+        if (hexInput) hexInput.value = defaultColor;
+      }
+    };
+    const syncToPref = () => {
+      const raw = String(hexInput?.value ?? "").trim();
+      const m = raw.match(/^#?([0-9a-fA-F]{6})$/);
+      if (m) {
+        const hex = "#" + m[1].toLowerCase();
+        picker.value = hex;
+        if (hexInput && hexInput.value !== hex) hexInput.value = hex;
+        try {
+          Zotero.Prefs.set(fullKey, hex, true);
         } catch (e) {
-          Zotero.log("[DualTitle] color reset error: " + e);
+        }
+      } else {
+        syncFromPref();
+      }
+      try {
+        refresh();
+      } catch (e) {
+      }
+    };
+    syncFromPref();
+    const onPickerChange = () => {
+      const hex = picker.value || defaultColor;
+      if (hexInput) hexInput.value = hex;
+      try {
+        Zotero.Prefs.set(fullKey, hex, true);
+      } catch (e) {
+      }
+      try {
+        refresh();
+      } catch (e) {
+      }
+    };
+    picker.addEventListener("input", onPickerChange);
+    picker.addEventListener("change", onPickerChange);
+    if (hexInput) {
+      hexInput.addEventListener("input", syncToPref);
+      hexInput.addEventListener("change", syncToPref);
+    }
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        try {
+          Zotero.Prefs.set(fullKey, defaultColor, true);
+        } catch (e) {
+        }
+        picker.value = defaultColor;
+        if (hexInput) hexInput.value = defaultColor;
+        Zotero.debug(`[DualTitle] ${suffix} reset to ${defaultColor}`);
+        try {
+          refresh();
+        } catch (e) {
         }
       });
     }
@@ -975,6 +1297,8 @@
     onShutdown,
     onMainWindowLoad,
     onMainWindowUnload,
+    onLibraryViewLoad,
+    onLibraryViewUnload,
     onNotify,
     onPrefsEvent,
     onShortcuts

@@ -42,3 +42,12 @@ pref-child-row-height-keep =
     .label = 保持不变
 
 pref-help = Dual Title v{ $version } ({ $time })
+
+pref-batch-heading = 批量翻译标题
+pref-batch-startup =
+    .label = 启动 1 分钟后自动补译“我的文库”中的标题
+pref-batch-hint = 手动翻译覆盖当前文库的所有分类，自动补译仅检查个人文库。只将缺少译名或翻译失败的非中文标题发送给 PDF Translate 配置的服务。停止后保留已保存的译名。
+pref-batch-start =
+    .label = 一键翻译所有标题
+pref-batch-stop =
+    .label = 停止

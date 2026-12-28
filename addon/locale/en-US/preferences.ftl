@@ -42,3 +42,12 @@ pref-child-row-height-keep =
     .label = Keep unchanged
 
 pref-help = Dual Title v{ $version } ({ $time })
+
+pref-batch-heading = Batch title translation
+pref-batch-startup =
+    .label = Translate missing and failed titles in My Library one minute after startup
+pref-batch-hint = Manual translation covers the selected library. The startup check only scans My Library. Non-Chinese titles with missing or failed translations are sent to the service configured in PDF Translate. Stopping keeps saved translations.
+pref-batch-start =
+    .label = Translate all titles
+pref-batch-stop =
+    .label = Stop

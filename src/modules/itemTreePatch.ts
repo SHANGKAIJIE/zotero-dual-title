@@ -1,287 +1,344 @@
-/**
- * itemTreePatch.ts — Dual Title 核心补丁
- *
- * 直接补丁 VirtualizedTable._renderItem：
- * itemsView._renderItem 在 VirtualizedTable 创建时已通过 bind(this) 捕获，
- * 替换实例属性无效。改为补丁 tree._renderItem（VirtualizedTable 实例方法）。
- */
+import { getTranslationFromExtra } from "./translate";
+import { getPref as readPref } from "../utils/prefs";
 
-import { getPref } from "../utils/prefs";
+// Zotero 11 has a separate virtual table for each library tab.
+const windows = new Set<any>();
+const tables = new Map<any, ReturnType<typeof attach>>();
+let timer: any;
+let refreshTimer: any;
+let layoutTimer: any;
+let idleDelay = 500;
 
-let _patched = false;
-let _originalRowHeight: number = 0;
-let _itemsView: any = null;
-let _patchRetryCount = 0;
-const MAX_PATCH_RETRY = 30;
+// Repair visible layout changes promptly, even when the fallback check is idle.
+function requestLayout() {
+  if (layoutTimer != null || refreshTimer != null) return;
+  layoutTimer = setTimeout(() => {
+    layoutTimer = undefined;
+    scan();
+  }, 16);
+}
+const preferences = new Map<string, unknown>();
+function getPref(key: Parameters<typeof readPref>[0]) {
+  if (!preferences.has(key)) preferences.set(key, readPref(key));
+  return preferences.get(key);
+}
 
-export function setDocument(_doc: Document) {}
+export function setDocument(doc: Document) {
+  if (doc.defaultView) windows.add(doc.defaultView);
+}
+
+// Use the language field only. Never infer language from the title or change metadata.
+export function isChineseLanguage(item: Zotero.Item): boolean {
+  try {
+    const code = String(item.getField("language") || "").trim();
+    return /^(?:zh|zho|chi)(?:[-_][a-z0-9]+)*$/i.test(code);
+  } catch {
+    return false;
+  }
+}
+
+function attach(view: any, tree: any) {
+  const original = tree._renderItem;
+  const hadOwn = Object.prototype.hasOwnProperty.call(tree, "_renderItem");
+  let base = tree._rowHeight;
+  let applied = base;
+  let list: any;
+  let active = true;
+  let count = -1;
+  let custom: number[][] = [];
+  let dirty = true;
+  let pending: any;
+  let generation = 0;
+  let compactRows = false;
+  let compactChildren = false;
+  function singleLine(item: any): boolean {
+    if (!item || !compactRows) return false;
+    return item.isRegularItem?.() ? isChineseLanguage(item) : compactChildren;
+  }
+  let lastBase = base;
+  let rows: any;
+  let cursor = 0;
+  let result: number[][] = [];
+
+  // Zotero 11 calls _toggleOpenState synchronously, then notifies the list.
+  // Only intercept interactive toggles, not internal sort/search batch changes.
+  const provider = view.rowProvider;
+  const toggle = provider?.toggleOpenState;
+  const mutate = provider?._toggleOpenState;
+  const ownsToggle = provider && Object.prototype.hasOwnProperty.call(provider, "toggleOpenState");
+  const ownsMutate = provider && Object.prototype.hasOwnProperty.call(provider, "_toggleOpenState");
+  let interactive = false;
+  function publicToggle(this: any, ...args: any[]) {
+    const previous = interactive;
+    interactive = true;
+    try { return toggle.apply(this, args); }
+    finally { interactive = previous; }
+  }
+  function changeRows(this: any, index: number, ...args: any[]) {
+    const track = active && interactive && compactRows && !dirty &&
+      rows === provider._rows && count === view.rowCount && list === tree._jsWindow;
+    const value = mutate.call(this, index, ...args);
+    if (!track || count === view.rowCount) return value;
+    try {
+      const start = index + 1;
+      const delta = view.rowCount - count;
+      const removedEnd = start + Math.max(0, -delta);
+      const inserted: number[][] = [];
+      for (let i = start; i < start + delta; i++) {
+        const item = view.getRow(i)?.ref;
+        if (singleLine(item)) inserted.push([i, base]);
+      }
+      // Keep offsets sorted, including any already expanded items below this one.
+      const adjust = (heights: number[][]) => [
+        ...heights.filter(([i]) => i < start),
+        ...inserted,
+        ...heights.filter(([i]) => i >= removedEnd).map(([i,h]) => [i + delta, h]),
+      ];
+      custom = adjust(custom);
+      if (pending != null && start <= cursor) {
+        result = adjust(result);
+        cursor = Math.max(start, cursor + delta);
+      }
+      count = view.rowCount;
+      // updateCustomRowHeights updates both the DOM height map and WindowedList
+      // before Zotero runs its update listeners and restores the scroll position.
+      tree.updateCustomRowHeights(custom);
+    } catch (e) {
+      dirty = true;
+      Zotero.debug("[DualTitle] toggle: " + e);
+    }
+    return value;
+  }
+  if (typeof toggle === "function" && typeof mutate === "function" &&
+      typeof tree.updateCustomRowHeights === "function") {
+    provider.toggleOpenState = publicToggle;
+    provider._toggleOpenState = changeRows;
+  }
+  function cancelWork() {
+    generation++;
+    if (pending != null) clearTimeout(pending);
+    pending = undefined;
+  }
+  function render(index: number, old?: HTMLElement) {
+    const node = original.call(tree, index, old);
+    if (!active || !node) return node;
+    try {
+      // Native Zotero reuses the row but rebuilds its cells.
+      node.classList.remove("dual-row-item");
+      if (!compactRows) return node;
+      const item = view.getRow(index)?.ref;
+      const compact = singleLine(item);
+      if (!compact && item?.isRegularItem?.()) injectTranslation(node, item);
+      if (pending == null && !!tree._customRowHeightMap?.[index] !== compact) dirty = true;
+      if (dirty || tree._rowHeight !== applied || tree._jsWindow !== list ||
+          count !== view.rowCount || rows !== view.rowProvider?._rows) requestLayout();
+    } catch (e) { Zotero.debug("[DualTitle] row: " + e); }
+    return node;
+  }
+  const bound = render.bind(tree);
+  tree._renderItem = render;
+
+  function sync(force = false) {
+    const next = tree._jsWindow;
+    if (!next || !active) return;
+    const enabled = getPref("enableDualTitle") !== false;
+    const keepChildren = enabled && getPref("childRowHeightMode") === "keep";
+    const currentRows = view.rowProvider?._rows;
+    const changed = next !== list || tree._rowHeight !== applied || next.itemHeight !== applied;
+    const rebuild = enabled !== compactRows || keepChildren !== compactChildren || (enabled && (dirty || count !== view.rowCount ||
+      rows !== currentRows || next !== list));
+    if (!force && !changed && !rebuild && (!enabled || next.customRowHeights === custom)) return;
+    if (tree._rowHeight !== applied && tree._rowHeight > 10) base = tree._rowHeight;
+    const mult = Number(getPref("rowHeightMultiplier"));
+    applied = enabled ? Math.round(base * (mult >= 1 && mult <= 5 ? mult : 2)) : base;
+    tree._rowHeight = applied;
+    count = view.rowCount;
+    rows = currentRows;
+    compactRows = enabled;
+    compactChildren = keepChildren;
+    list = next;
+    dirty = false;
+
+    // Let the virtual list paint before classifying the rest of a large library.
+    if (rebuild || base !== lastBase) {
+      cancelWork();
+      lastBase = base;
+      const token = generation;
+      result = [];
+      cursor = 0;
+      const collect = (end: number) => {
+        for (; cursor < end; cursor++) {
+          const item = view.getRow(cursor)?.ref;
+          if (singleLine(item)) result.push([cursor, base]);
+        }
+      };
+      if (enabled) collect(Math.min(count, 64));
+      custom = result.slice();
+      if (enabled && cursor < count) {
+        const step = () => {
+          if (!active || token !== generation) return;
+          pending = undefined;
+          if (tree._jsWindow !== next || view.rowCount !== count ||
+              view.rowProvider?._rows !== rows) { dirty = true; return; }
+          try {
+            const start = Date.now();
+            const limit = Math.min(count, cursor + 2048);
+            do { collect(Math.min(limit, cursor + 128)); }
+            while (cursor < limit && Date.now() - start < 4);
+            if (cursor < count) { pending = setTimeout(step, 8); return; }
+            if (result.length === custom.length &&
+                result.every(([i], k) => i === custom[k][0])) return;
+            // A change below every mounted row only affects the scrollbar.
+            let firstChange = 0;
+            while (firstChange < custom.length && firstChange < result.length &&
+                   custom[firstChange][0] === result[firstChange][0]) firstChange++;
+            const affected = Math.min(custom[firstChange]?.[0] ?? Infinity,
+                                      result[firstChange]?.[0] ?? Infinity);
+            custom = result;
+            tree.updateCustomRowHeights?.(custom);
+            next.update();
+            const mounted = next._renderedRows;
+            if (!mounted?.size || typeof mounted.keys !== "function" ||
+                Array.from(mounted.keys() as Iterable<number>).some(i => i >= affected)) {
+              next.invalidate();
+            }
+          } catch (e) { Zotero.debug("[DualTitle] heights: " + e); }
+        };
+        pending = setTimeout(step, 24);
+      }
+    }
+    if (next.customRowHeights !== custom && (enabled || next.customRowHeights?.length)) {
+      tree.updateCustomRowHeights?.(custom);
+    }
+    // WindowedList captures a bound renderer when it is constructed.
+    next.update({itemHeight: applied, renderItem: tree._renderItem === render
+      ? bound : tree._renderItem.bind(tree)});
+    next.invalidate();
+    idleDelay = 500;
+  }
+  // Collection changes can replace the tree before the old renderer runs again.
+  const bindings = [view.onRefresh, view.onRowCountChange].filter(event =>
+    typeof event?.addListener === "function" && typeof event.removeListener === "function");
+  const onViewChange = () => { if (active) requestLayout(); };
+  for (const event of bindings) {
+    try { event.addListener(onViewChange); }
+    catch (e) { Zotero.debug("[DualTitle] listener: " + e); }
+  }
+  function detach() {
+    for (const event of bindings) {
+      try { event.removeListener(onViewChange); } catch {}
+    }
+    cancelWork();
+    active = false;
+    if (provider?.toggleOpenState === publicToggle) {
+      if (ownsToggle) provider.toggleOpenState = toggle;
+      else delete provider.toggleOpenState;
+    }
+    if (provider?._toggleOpenState === changeRows) {
+      if (ownsMutate) provider._toggleOpenState = mutate;
+      else delete provider._toggleOpenState;
+    }
+    if (tree._renderItem === render) {
+      if (hadOwn) tree._renderItem = original;
+      else delete tree._renderItem;
+    }
+    if (!tree._jsWindow) return;
+    if (tree._rowHeight === applied) tree._rowHeight = base;
+    tree.updateCustomRowHeights?.(tree.props?.customRowHeights ?? []);
+    tree._jsWindow.update({itemHeight: tree._rowHeight, renderItem: tree._renderItem.bind(tree)});
+    tree._jsWindow.invalidate();
+  }
+  return {sync, detach};
+}
+
+const unloaded = new WeakSet<object>();
+const libraryTrees = new WeakMap<object, any>();
+function release(tree: any) {
+  const state = tables.get(tree);
+  tables.delete(tree);
+  try { state?.detach(); } catch (e) { Zotero.debug("[DualTitle] detach: " + e); }
+}
+
+export function removeWindow(win: Window) {
+  windows.delete(win);
+  win.document.getElementById("dualtitle-styles")?.remove();
+}
+
+export function removeLibrary(library: any) {
+  unloaded.add(library);
+  release(libraryTrees.get(library));
+  libraryTrees.delete(library);
+}
+
+function connect(library: any, force: boolean) {
+  if (!library || unloaded.has(library)) return;
+  const view = library.itemsView;
+  const tree = view?.tree;
+  if (!tree?._jsWindow || !tree._renderItem || !tree._rowHeight) return;
+  const previous = libraryTrees.get(library);
+  if (previous && previous !== tree) release(previous);
+  libraryTrees.set(library, tree);
+  try {
+    if (!tables.has(tree)) tables.set(tree, attach(view, tree));
+    tables.get(tree)!.sync(force);
+  } catch (e) { Zotero.debug("[DualTitle] table: " + e); }
+  return tree;
+}
+
+export function attachLibrary(library: any) {
+  unloaded.delete(library);
+  if (!connect(library, false)) requestLayout();
+}
+
+function scan(force = false) {
+  const seen = new Set<any>();
+  let waiting = false;
+  for (const win of windows) {
+    if (win.closed) { windows.delete(win); continue; }
+    const pane = win.ZoteroPane;
+    for (const library of pane?.libraryViews ?? [pane]) {
+      if (library?.loaded === false) continue;
+      const tree = connect(library, force);
+      if (tree) seen.add(tree);
+      else if (library) waiting = true;
+    }
+  }
+  for (const tree of tables.keys()) if (!seen.has(tree)) release(tree);
+  if (waiting) idleDelay = 500;
+}
 
 export function patch() {
-  if (_patched) return;
-  tryPatch();
-}
-
-function tryPatch() {
-  if (_patched) return;
-
-  let itemsView: any = null;
-  try {
-    const win = Zotero.getMainWindow();
-    itemsView = win?.ZoteroPane?.itemsView;
-  } catch (e) {}
-
-  if (!itemsView) {
-    if (_patchRetryCount++ < MAX_PATCH_RETRY) {
-      setTimeout(() => tryPatch(), 500);
+  if (timer != null) return;
+  function check() {
+    try { scan(); } finally {
+      timer = setTimeout(check, idleDelay);
+      idleDelay = Math.min(4000, idleDelay * 2);
     }
-    return;
   }
-
-  _itemsView = itemsView;
-  const tree = itemsView.tree;
-  if (!tree || typeof tree._renderItem !== 'function') {
-    if (_patchRetryCount++ < MAX_PATCH_RETRY) {
-      setTimeout(() => tryPatch(), 500);
-    }
-    return;
-  }
-
-  // 透传补丁 itemsView._renderItem — 保留 ztoolkit 的 _renderCell hook 链
-  const origIVRI = itemsView._renderItem;
-  itemsView._renderItem = function(
-    index: number, selection: any, oldDiv: HTMLElement | null, columns: any[],
-  ) {
-    return origIVRI.call(this, index, selection, oldDiv, columns);
-  };
-
-  // 直接补丁 VirtualizedTable._renderItem
-  // itemsView._renderItem 在 VirtualizedTable 创建时已 bind(this) 到 tree.props.renderItem
-  // 修改 itemsView._renderItem 不会影响 tree.props.renderItem
-  const originalTreeRenderItem = tree._renderItem.bind(tree);
-  tree._renderItem = function(
-    index: number, oldElem: HTMLElement | null,
-  ) {
-    const node = originalTreeRenderItem(index, oldElem);
-    try {
-      if (!_itemsView) return node;
-      const row = _itemsView.getRow(index);
-      const isRegular = row?.ref?.isRegularItem?.();
-      const childMode = String(getPref('childRowHeightMode') || 'follow');
-      Zotero.log(`[DualTitle-DEBUG] renderItem idx=${index} regular=${!!isRegular} childMode=${childMode} origH=${_originalRowHeight} rowH=${tree._rowHeight} hasDualClass=${node.classList.contains('dual-row-item')}`);
-
-      ensureChildHeights();
-
-      if (isRegular) {
-        // 清理可能遗留的 padding（之前作为下属条目渲染时设置的）
-        const pc = node.querySelector('.cell.primary') as HTMLElement | null;
-        if (pc) {
-          pc.style.paddingTop = '';
-          pc.style.paddingBottom = '';
-        }
-        injectTranslation(node, row.ref);
-      } else {
-        node.style.removeProperty('height');
-        node.style.removeProperty('overflow');
-        node.classList.remove('dual-title-child-row');
-        // 清理之前可能设置的 padding
-        node.style.paddingTop = '';
-        node.style.paddingBottom = '';
-        // 在 follow 模式下，给下属条目的 primaryCell 设置 padding 实现垂直居中
-        if (childMode === 'follow' && _originalRowHeight && tree._rowHeight > _originalRowHeight) {
-          const pc = node.querySelector('.cell.primary') as HTMLElement | null;
-          if (pc) {
-            const extra = tree._rowHeight - _originalRowHeight;
-            pc.style.paddingTop = `${Math.floor(extra / 2)}px`;
-            pc.style.paddingBottom = `${Math.ceil(extra / 2)}px`;
-          }
-        }
-        if (node.classList.contains('dual-row-item')) {
-          const primaryCell = node.querySelector('.cell.primary') as HTMLElement;
-          if (primaryCell) cleanupDualRowClasses(node, primaryCell);
-        }
-      }
-    } catch (e) {
-      Zotero.log("[DualTitle] renderItem error: " + e);
-    }
-    return node;
-  };
-
-  setRowHeight();
-  _patched = true;
-  Zotero.log("[DualTitle] Patched VirtualizedTable._renderItem");
-  ensureChildHeights();
-  scheduleDelayedRefresh();
+  check();
 }
-
-/** 等待 rows 加载后强制刷新（触发 React 重渲染新建 renderItem 绑定） */
-function scheduleDelayedRefresh() {
-  let tries = 0;
-  let triggered = false;
-  const attempt = async () => {
-    if (triggered) return;
-    try {
-      if (_itemsView && _itemsView.rowCount > 0) {
-        triggered = true;
-        Zotero.log(`[DualTitle] Delayed refresh at try ${tries}: ${_itemsView.rowCount} rows`);
-        // 等待数据加载 → React 重渲染 → 新建 renderItem 绑定（含 itemsView 透传补丁）
-        try { await _itemsView.refresh?.(); } catch (e) {}
-        ensureChildHeights();
-        forceRerender();
-        return;
-      }
-    } catch (e) {
-      Zotero.log("[DualTitle] scheduleDelayedRefresh error: " + e);
-    }
-    if (++tries < 30) {
-      setTimeout(attempt, 500);
-    }
-  };
-  setTimeout(attempt, 300);
-}
-
-export function setRowHeight() {
-  if (!_itemsView) return;
-  try {
-    const tree = _itemsView.tree;
-    if (!tree) return;
-    const enableDual = getPref('enableDualTitle') !== false;
-    const childMode = String(getPref('childRowHeightMode') || 'follow');
-    Zotero.log(`[DualTitle-DEBUG] setRowHeight: enableDual=${enableDual} origH=${_originalRowHeight} treeH=${tree._rowHeight} childMode=${childMode}`);
-    if (!enableDual) {
-      if (_originalRowHeight && _originalRowHeight > 10) {
-        tree._rowHeight = _originalRowHeight;
-        if (tree._jsWindow) {
-          try {
-            const opts = tree._getWindowedListOptions();
-            opts.itemHeight = _originalRowHeight;
-            tree._jsWindow.update(opts);
-          } catch (e) {
-            tree._jsWindow.update({ itemHeight: _originalRowHeight });
-          }
-          tree._jsWindow.invalidate();
-        }
-      }
-      try { tree.updateCustomRowHeights?.([]); } catch {}
-      return;
-    }
-    if ((!_originalRowHeight || _originalRowHeight <= 10) && tree._rowHeight && tree._rowHeight > 10) {
-      _originalRowHeight = tree._rowHeight;
-      Zotero.log("[DualTitle] Captured originalRowHeight=" + _originalRowHeight);
-    }
-    if (_originalRowHeight && _originalRowHeight > 10) {
-      let mult = parseFloat(String(getPref('rowHeightMultiplier') || '2'));
-      if (isNaN(mult) || mult < 1 || mult > 5) mult = 2;
-      const newHeight = Math.max(Math.round(_originalRowHeight * mult), _originalRowHeight);
-      Zotero.log(`[DualTitle-DEBUG] setRowHeight: orig=${_originalRowHeight} mult=${mult} new=${newHeight} old=${tree._rowHeight}`);
-      if (tree._rowHeight !== newHeight) {
-        tree._rowHeight = newHeight;
-        Zotero.log("[DualTitle] RowHeight: base=" + _originalRowHeight + " mult=" + mult + " result=" + tree._rowHeight);
-      }
-      ensureChildHeights();
-      forceRerender();
-    }
-  } catch (e) {
-    Zotero.log("[DualTitle] setRowHeight error: " + e);
-  }
-}
-
 export function unpatch() {
-  // unpatch 略（运行时不需要反向操作）
-  _itemsView = null;
-  _patched = false;
-  _patchRetryCount = 0;
-  _originalRowHeight = 0;
+  if (timer != null) clearTimeout(timer);
+  timer = undefined;
+  idleDelay = 500;
+  if (layoutTimer != null) clearTimeout(layoutTimer);
+  layoutTimer = undefined;
+  if (refreshTimer != null) clearTimeout(refreshTimer);
+  refreshTimer = undefined;
+  preferences.clear();
+  for (const win of windows) win.document?.getElementById("dualtitle-styles")?.remove();
+  windows.clear();
+  scan();
 }
-
 export function refresh() {
-  if (_itemsView) {
-    // 仅重渲染，不调 _itemsView.refresh()——该方法是 async 且无 await，异步回调中会
-    // 直接修改 selection.focused，与后续 forceRerender 的 focused 保护竞态。
-    // 设置面板变化时数据未变，setRowHeight() + forceRerender() 已足够。
-    forceRerender();
-  }
+  preferences.clear();
+  if (refreshTimer != null) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    scan(true);
+  }, 16);
 }
 
-function forceRerender() {
-  if (!_itemsView) return;
-  try {
-    const tree = _itemsView.tree;
-    if (!tree) return;
-    // 保存 selection 状态：_itemsView.refresh() 是异步的，可能在 forceRerender 返回后
-    // 才修改 selection.focused，selectEventsSuppressed 挡不住直接赋值。
-    const sel = tree.selection as any;
-    const savedFocused = sel?.focused as number | undefined;
-    const savedSelectedSet = sel?.selected ? new Set(sel.selected) as Set<number> : null;
-    const origSuppressed = sel?.selectEventsSuppressed;
-    if (sel) sel.selectEventsSuppressed = true;
-    Zotero.log("[DualTitle] forceRerender");
-    if (tree._jsWindow && tree._rowHeight) {
-      try {
-        const opts = tree._getWindowedListOptions();
-        opts.itemHeight = tree._rowHeight;
-        // 移除 customRowHeights：_getWindowedListOptions 返回的来自 this.props
-        // （始终为 []），会覆盖 ensureChildHeights 设置的正确值。
-        // 保留 renderItem 等字段，确保 dual-title 包装函数被 jsWindow 使用。
-        delete (opts as any).customRowHeights;
-        tree._jsWindow.update(opts);
-      } catch (e) {
-        tree._jsWindow.update({ itemHeight: tree._rowHeight });
-      }
-    }
-    if (typeof tree.invalidate === 'function') tree.invalidate();
-    if (typeof tree.rerender === 'function') tree.rerender();
-    if (tree._jsWindow) {
-      tree._jsWindow.invalidate();
-      try { tree._jsWindow.render(); } catch (e) {}
-    }
-    // 强制恢复 selection.focused（直接赋值、不依赖事件系统）
-    if (sel && savedFocused !== undefined) {
-      sel.focused = savedFocused;
-    }
-    // 恢复 selection 事件
-    if (sel) sel.selectEventsSuppressed = origSuppressed ?? false;
-  } catch (e) {
-    Zotero.log("[DualTitle] forceRerender error: " + e);
-  }
-}
-
-let _lastEnsureTime = 0;
-
-function ensureChildHeights() {
-  if (!_itemsView || !_originalRowHeight) return;
-  // 节流：100ms 内不重复执行，合并渲染循环中的多次调用为一次全量重算
-  const now = Date.now();
-  if (now - _lastEnsureTime < 100) return;
-  _lastEnsureTime = now;
-  try {
-    const tree = _itemsView.tree;
-    if (!tree) return;
-    const childMode = String(getPref('childRowHeightMode') || 'follow');
-    if (childMode === 'keep') {
-      const rowCount = _itemsView.rowCount ?? 0;
-      if (rowCount === 0) return;
-      const customHeights: [number, number][] = [];
-      for (let i = 0; i < rowCount; i++) {
-        try {
-          const row = _itemsView.getRow(i);
-          if (row?.ref && !row.ref.isRegularItem?.()) {
-            customHeights.push([i, _originalRowHeight]);
-          }
-        } catch (e) {}
-      }
-      if (typeof tree.updateCustomRowHeights === 'function') {
-        tree.updateCustomRowHeights(customHeights);
-        Zotero.log(`[DualTitle-DEBUG] ensureChildHeights: keep, ${customHeights.length} child rows`);
-      }
-    } else {
-      if (typeof tree.updateCustomRowHeights === 'function') {
-        tree.updateCustomRowHeights([]);
-      }
-    }
-  } catch (e) {
-    Zotero.log("[DualTitle-DEBUG] ensureChildHeights error: " + e);
-  }
-}
 
 function updateCellText(ct: HTMLElement, text: string) {
   // 只替换第一个文本节点，保留其他子元素（Ethereal Style 进度条等）
@@ -325,7 +382,6 @@ function cleanupDualRowClasses(div: HTMLElement, primaryCell: HTMLElement, item?
         const trans = getTranslation(item);
         const cleaned = stripAppendedTranslation(realTitle, trans);
         if (cleaned && cleaned !== realTitle) {
-          Zotero.log(`[DualTitle-DEBUG] cleanup 清理拼接污染: len=${realTitle.length}->${cleaned.length}`);
           realTitle = cleaned;
         }
       } catch (e) { /* silent */ }
@@ -351,39 +407,17 @@ function calcCellTextOffset(firstLine: HTMLElement): number {
 }
 
 function injectTranslation(div: HTMLElement, item: Zotero.Item) {
+  const dm = getPref('displayMode');
+  if (dm === 'original') return;
+  const isRemarkMode = dm === 'original-remark';
+  const translation = isRemarkMode ? null : getTranslation(item);
+  const secondLineContent = isRemarkMode ? getRemark(item) : translation;
+  if (!secondLineContent) return;
   const primaryCell = div.querySelector('.cell.primary') as HTMLElement;
   if (!primaryCell) return;
-
-  const enableDual = getPref('enableDualTitle') !== false;
-  if (!enableDual) {
-    if (div.classList.contains('dual-row-item')) cleanupDualRowClasses(div, primaryCell, item);
-    return;
-  }
-
-  const translation = getTranslation(item);
-  const remark = getRemark(item);
-  const dm = String(getPref('displayMode') || 'original-translated');
-  const titleOrder = String(getPref('titleOrder') || 'original-first');
-  const showOriginalOnly = dm === 'original';
+  const doc = div.ownerDocument;
+  const secondLineFirst = getPref('titleOrder') === 'subtitle-first';
   const showTranslatedOnly = dm === 'translated';
-  const isRemarkMode = dm === 'original-remark';
-
-  // 第二行内容：简记模式用 remark，翻译模式用 translation
-  const secondLineContent = isRemarkMode ? remark : translation;
-  const secondLineFirst = titleOrder === 'subtitle-first';
-  const hasSecondLine = !!secondLineContent;
-
-  Zotero.log(`[DualTitle-DEBUG] injectTranslation: item="${String(item.getField('title')).substring(0, 50)}..." len=${(item.getField('title') as string).length} translation="${String(translation).substring(0, 30)}..." dm=${dm} hasSecond=${hasSecondLine}`);
-
-  if (!hasSecondLine && !div.classList.contains('dual-row-item')) return;
-
-  const doc = div.ownerDocument || Zotero.getMainWindow()?.document;
-  if (!doc) return;
-
-  if (showOriginalOnly || !hasSecondLine) {
-    cleanupDualRowClasses(div, primaryCell, item);
-    return;
-  }
 
   // === 模式 2：仅翻译标题（替换原标题文字） ===
   if (showTranslatedOnly) {
@@ -404,61 +438,22 @@ function injectTranslation(div: HTMLElement, item: Zotero.Item) {
   // 检测方法：如果 title 末尾包含与 extra 中翻译相同的子串（允许标点差异），则剥离
   let originalTitle = item.getField('title') as string;
   if (originalTitle && secondLineContent && originalTitle.length > secondLineContent.length * 2) {
-    const transNormalized = getTranslation(item) || '';
+    const transNormalized = translation ?? getTranslation(item) ?? '';
     const cleaned = stripAppendedTranslation(originalTitle, transNormalized);
     if (cleaned && cleaned !== originalTitle) {
-      Zotero.log(`[DualTitle-DEBUG] 清理拼接污染: len=${originalTitle.length}->${cleaned.length} "${cleaned.substring(0, 30)}..."`);
       originalTitle = cleaned;
     }
   }
 
-  const ct = Array.from(primaryCell.children).find((el) => el.classList.contains('cell-text')) as HTMLElement | null;
-  // 更新 cellText：只替换第一个文本节点，保留 Ethereal Style 进度条等子元素
-  if (ct && originalTitle) {
+  const ct = primaryCell.querySelector('.cell-text') as HTMLElement | null;
+  if (ct && originalTitle && ct.textContent !== originalTitle && !ct.childElementCount) {
     updateCellText(ct, originalTitle);
   }
-  // 清除 firstLine 中的旧 cellText（如果有，从上一轮渲染残留）
-  const oldCellTextInFirst = primaryCell.querySelector('.dual-row-first-line .cell-text') as HTMLElement | null;
-  if (oldCellTextInFirst && oldCellTextInFirst !== ct) {
-    oldCellTextInFirst.remove();
-  }
-  if (ct?.dataset.dualTitleOriginal) delete ct.dataset.dualTitleOriginal;
-
-  let firstLine = primaryCell.querySelector('.dual-row-first-line') as HTMLElement;
-  if (!firstLine) {
-    firstLine = doc.createElement('span');
-    firstLine.className = 'dual-row-first-line';
-    primaryCell.insertBefore(firstLine, primaryCell.firstChild);
-  }
-
-  const firstLineElements: HTMLElement[] = [];
-  const indent = primaryCell.querySelector('.cell-indent') as HTMLElement;
-  if (indent) firstLineElements.push(indent);
-  const twisty = primaryCell.querySelector('.twisty, .spacer-twisty') as HTMLElement;
-  if (twisty) firstLineElements.push(twisty);
-  const cellIcon = primaryCell.querySelector('.cell-icon, .icon-item-type') as HTMLElement;
-  if (cellIcon) firstLineElements.push(cellIcon);
-  const colorSwatch = primaryCell.querySelector('.colored-tag-swatches') as HTMLElement;
-  if (colorSwatch) firstLineElements.push(colorSwatch);
-  // 收集 emoji 标签：原生 Zotero（itemTreeRow.js）将每个 emoji 渲染为独立
-  // .tag-swatch.emoji span（不在 .colored-tag-swatches 容器内），
-  // 必须逐个收集搬入 firstLine，否则会滞留在 .dual-row-first-line 之外
-  // 导致多 emoji 垂直堆叠、原标题被挤走的布局 bug。
-  const emojiSwatches = Array.from(primaryCell.children).filter(
-    (el): el is HTMLElement =>
-      !!el.classList &&
-      el.classList.contains('tag-swatch') &&
-      el.classList.contains('emoji'),
-  );
-  for (const es of emojiSwatches) firstLineElements.push(es);
-  // cellText — 只找 primaryCell 的直接子级（Zotero 新渲染的），排除 firstLine 中的残留
-  const cellTextEl = Array.from(primaryCell.children).find((el) => el.classList.contains('cell-text')) as HTMLElement | null;
-  if (cellTextEl) { firstLineElements.push(cellTextEl); cellTextEl.style.position = 'relative'; }
-
-  while (firstLine.firstChild) firstLine.removeChild(firstLine.firstChild);
-  for (const el of firstLineElements) {
-    firstLine.appendChild(el);
-  }
+  // Keep native icons and tags in their original order.
+  const firstLine = doc.createElement('span');
+  firstLine.className = 'dual-row-first-line';
+  while (primaryCell.firstChild) firstLine.appendChild(primaryCell.firstChild);
+  primaryCell.appendChild(firstLine);
 
   const alignPadding = calcCellTextOffset(firstLine);
 
@@ -506,8 +501,17 @@ function injectTranslation(div: HTMLElement, item: Zotero.Item) {
   }
 }
 
+// Cache only rendered items. Batch scans must not populate this cache.
+const renderedTranslations = new WeakMap<Zotero.Item, { extra: string; value: string | null }>();
 function getTranslation(item: Zotero.Item): string | null {
-  return getFieldFromExtra(item, ["title-translation", "dual-row-translation"]);
+  const extra = String(item.getField("extra") || "");
+  if (!extra) return null;
+  const cached = renderedTranslations.get(item);
+  if (cached?.extra === extra) return cached.value;
+  const value = getTranslationFromExtra(item, extra);
+  if (extra.length <= 4096) renderedTranslations.set(item, {extra, value});
+  else renderedTranslations.delete(item);
+  return value;
 }
 
 function getRemark(item: Zotero.Item): string | null {
@@ -567,18 +571,15 @@ function stripAppendedTranslation(title: string, translation: string | null): st
 function getFieldFromExtra(item: Zotero.Item, keys: string[]): string | null {
   const extra = item.getField('extra') as string;
   if (!extra) return null;
-  const normalizedKeys = keys.map(k =>
-    k.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().replace(/[\s_]+/g, '-')
-  );
   const lines = extra.split('\n');
   for (const line of lines) {
-    const match = line.match(/^([a-zA-Z][a-zA-Z -_]+):\s*(.+)$/);
+    const match = line.trim().match(/^([a-zA-Z][a-zA-Z _-]+):\s*(.+)$/);
     if (!match) continue;
     const key = match[1].trim()
       .replace(/([a-z])([A-Z])/g, '$1-$2')
       .toLowerCase()
       .replace(/[\s_]+/g, '-');
-    if (normalizedKeys.includes(key)) {
+    if (keys.includes(key)) {
       return match[2].trim();
     }
   }
