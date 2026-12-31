@@ -72,12 +72,6 @@ npm test
 npx tsc --noEmit
 ```
 
-可选的 Windows 实机验证需要可信的 Zotero 11.0 x64 原版 ZIP。测试会解压一份新程序，在 `.local-build/qa-*/` 内创建独立配置和数据库，默认用模拟服务和合成订阅测试安装包。用 --startup 检查冷启动与千条导入，用 --batch-ui 检查两行补译控件、停止、恢复和窄窗口布局。真实 PDF Translate 联测参数见 QA.md。完成后在该目录查看 `qa.json`，退出测试实例后可移除整份临时目录。详细结果见 [QA.md](QA.md)。
-
-```powershell
-python tests/zotero11/run.py "路径\Zotero-11.0_win-x64.zip"
-```
-
 ### 通用
 
 | 选项 | 默认值 | 说明 |
