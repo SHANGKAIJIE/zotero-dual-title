@@ -132,7 +132,7 @@ extra:
 
 - **PDF Translate API**：通过 `Zotero.PDFTranslate.api.translate(text, { pluginID, itemID, service })` 调用翻译
 - **Zotero Prefs**：通过 `extensions.zotero.dualtitle.*` 偏好键存储设置
-- **zotero-style**：已验证带颜色和 emoji 标签的条目在多插件组合下显示译名。插件及版本见 [验收清单](QA.md)
+- **zotero-style**：已验证带颜色和 emoji 标签的条目在多插件组合下显示译名
 
 ## 开发
 
