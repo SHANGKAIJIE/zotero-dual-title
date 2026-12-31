@@ -1,8 +1,8 @@
 # Dual Title
 
-![Zotero 7+](https://img.shields.io/badge/Zotero-7%2F8%2F9-green)
+![Zotero 11](https://img.shields.io/badge/Zotero-11-green)
 ![License](https://img.shields.io/badge/License-AGPL--3.0-blue)
-![Version](https://img.shields.io/badge/Version-0.1.8-blue)
+![Version](https://img.shields.io/badge/Version-0.1.9-blue)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 在 Zotero 条目列表中将翻译标题显示为第二行，无需额外列。
@@ -22,21 +22,22 @@
   - 原标题 ＋ 简记
   - 仅原标题
   - 仅翻译标题
-- **标题顺序**：双行模式下可切换行序（原标题在上 / 副标题在上）
-- **副标题字重**：支持常规和加粗两种字重
-- **简记兼容**：支持从 extra 字段 `remark` 键读取简记内容，与翻译标题使用相同的字号/颜色设置
-- **条目行高调整**：可调节双行显示时的行高倍率（支持小数）
-- **下属条目行高**：独立控制附件、笔记等下属条目的行高（跟随主条目 / 保持不变）
-- **亮暗标题颜色**：亮/暗主题分别设置副标题文字颜色（默认 `#6b6b6b` / `#b9b9b9`），跟随 Zotero 亮暗主题自动切换，支持 Hex 输入与恢复默认
-- **zotero-style 兼容**：与 [zotero-style](https://github.com/MuiseDestiny/zotero-style) 的标签小圆点、列图标等特性兼容
-- **新条目自动翻译**：添加新条目时自动翻译非中文标题
-- **翻译管理**：翻译结果存储在条目的 extra 字段中，支持 `titleTranslation` 和 `dualRowTranslation` 两种 key
+- **条目行高调整**：所有标题模式均可调节行高倍率（支持小数）
+- **亮暗标题颜色**：亮/暗主题分别设置副标题文字颜色，跟随 Zotero 亮暗主题自动切换，支持 Hex 输入与恢复默认
+- **zotero-style 兼容**：保留 [zotero-style](https://github.com/MuiseDestiny/zotero-style) 原生图标和标签节点
+- **自动翻译「我的文库」中的新增条目标题** 仅处理新加入个人文库的条目。可用同行的「一键补译」补齐此前的缺译
+- **自动翻译「订阅」中的新增条目标题** 处理首次订阅和刷新时新增的条目，也会处理同一条目的标题修订。标题不变时保留原译名和简记
+- **批量补译**：两行各有「一键补译」，可单独查看进度和停止
 
 ## 安装
 
+### 从本地安装
+
+在 Zotero 11 中打开「工具 → 插件」，点击齿轮菜单，选择从文件安装 .xpi。如需保留旧版和已有资料，请使用独立配置和数据目录。如已安装版本号更高的本地试用版（如 0.1.16-rc.6），请手动选择 v0.1.9 的安装包，安装后核对版本。
+
 ### 从 Release 安装
 
-1. 下载最新版本的 `dual-title.xpi`
+1. 从 Releases 的 Assets 下载 `.xpi` 安装包
 2. 打开 Zotero → 工具 → 附加组件
 3. 将 xpi 文件拖拽到附加组件窗口
 4. 重启 Zotero
@@ -44,7 +45,7 @@
 ### 从源码构建
 
 ```bash
-git clone https://github.com/username/zotero-dual-title.git
+git clone https://github.com/SHANGKAIJIE/zotero-dual-title.git
 cd zotero-dual-title
 npm install
 npm run build
@@ -54,22 +55,39 @@ npm run build
 
 ### 依赖
 
-- **Zotero 7 / 8 / 9** (基于 Firefox ESR 115 / 128 / 140)
+- **Zotero 11**（本次适配与真实运行验收版本；旧版保留单文库回退路径，但尚未完成真实回归）
 - **[Zotero PDF Translate](https://github.com/windingwind/zotero-pdf-translate) 2.x+**（推荐，用于自动翻译标题）
 
 ## 配置
 
-打开 Zotero → 编辑 → 设置 → Dual Title。设置面板分为「通用」「副标题」「条目行高」三个分组：
+打开「编辑 → 设置 → Dual Title」。在双行模式下，主条目默认统一占用双行高度，避免加载译文时列表跳动。没有副标题时只显示原标题。仅原标题、仅翻译标题也使用主条目行高倍率。缺少译名时回退到原标题。
+
+### 本地构建与验证
+
+安装 Node.js、npm 和 Python 3 后，在项目根目录执行以下命令。构建产物保存在 `.local-build/`。
+
+```bash
+npm ci
+npm test
+npx tsc --noEmit
+```
+
+可选的 Windows 实机验证需要可信的 Zotero 11.0 x64 原版 ZIP。测试会解压一份新程序，在 `.local-build/qa-*/` 内创建独立配置和数据库，默认用模拟服务和合成订阅测试安装包。用 --startup 检查冷启动与千条导入，用 --batch-ui 检查两行补译控件、停止、恢复和窄窗口布局。真实 PDF Translate 联测参数见 QA.md。完成后在该目录查看 `qa.json`，退出测试实例后可移除整份临时目录。详细结果见 [QA.md](QA.md)。
+
+```powershell
+python tests/zotero11/run.py "路径\Zotero-11.0_win-x64.zip"
+```
 
 ### 通用
 
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
-| 启用双行标题显示 | 启用 | 插件总开关 |
+| 启用双行标题显示 | 启用 | 控制条目列表显示 |
 | 标题内容 | 原标题 ＋ 翻译标题 | 四种显示模式：仅原标题 / 仅翻译标题 / 原标题 ＋ 翻译标题 / 原标题 ＋ 简记 |
 | 标题顺序 | 原标题在上，副标题在下 | 双行模式下的行序（副标题在上，原标题在下） |
 | 标题间距 | 2px | 原标题行与副标题行之间的间距（0–40px） |
-| 新条目自动翻译 | 启用 | 添加新条目时自动翻译非中文标题 |
+| 自动翻译「我的文库」中的新增条目标题 | 启用 | 仅处理新增的个人文库非中文标题 |
+| 自动翻译「订阅」中的新增条目标题 | 关闭 | 处理新订阅、更新新增和标题修订 |
 
 ### 副标题
 
@@ -86,8 +104,11 @@ npm run build
 
 | 选项 | 默认值 | 说明 |
 |------|--------|------|
-| 主条目行高 | 2 倍 | 有翻译的主条目行高倍率（1–5 倍，支持小数） |
+| 主条目行高 | 2 倍 | 四种显示模式的主条目行高倍率（1–5 倍，支持小数） |
 | 下属条目行高 | 保持不变 | 附件、笔记等下属条目的行高策略（跟随主条目改变 / 保持不变） |
+| 中文原标题行高 | 跟随主条目改变 | 也可选「保持不变」 |
+
+中文原标题按去掉格式标签并去掉首尾空格后的文字判断。汉字占比超过 30% 时，包括中英混排，适用此设置。选「保持不变」时，单行按原生高度显示，有两行内容时保留容纳两行的最小高度，均不跟随倍率。界面字体大小和密度仍然生效。
 
 > **下属条目行高说明：**
 > - **跟随主条目改变**：下属条目与主条目使用相同的行高倍率
@@ -97,39 +118,9 @@ npm run build
 
 ### 核心机制
 
-插件通过**包装（monkey-patch）** Zotero 条目列表 VirtualizedTable 的 `_renderItem` 方法，在标题单元格渲染完成后注入翻译行。
+每个文库标签独立管理自己的虚拟表格。包装原生 `_renderItem`，保留缩进、图标、标签和原标题节点，将标题与副标题置于同一文本区域。上下标等富文本由 Zotero 的标题渲染器处理。自动翻译由新增通知与订阅改题事件触发，翻译请求在渲染之外处理。
 
-```
-VirtualizedTable._renderItem (patched)
-  ├── 原始 VirtualizedTable._renderItem
-  │   ├── itemsView._renderItem (Zotero 原生)
-  │   │   └── 行 div（含原标题、图标等）
-  │   └── 行高设置 / 事件绑定
-  └── injectTranslation(node, item)  ← 我们的注入点
-      ├── 构建 firstLine 容器
-      ├── 将 indent/twisty/icon/cell-text 移入 firstLine
-      └── 追加翻译行 transSpan
-```
-
-渲染后的 DOM 结构：
-
-```
-条目 Cell（flex column）
-├── .dual-row-first-line（flex row）
-│   ├── .cell-indent             ← 层级缩进
-│   ├── .twisty                  ← 展开/折叠按钮
-│   ├── .cell-icon               ← 条目类型图标
-│   ├── .colored-tag-swatches    ← zotero-style 标签小圆点
-│   └── .cell-text               ← 原标题文字
-└── .dual-row-translation        ← 翻译标题文字
-```
-
-### 下属条目行高
-
-使用 VirtualizedTable 原生 API `updateCustomRowHeights()` 实现变高行支持，无需 CSS hack：
-
-- **跟随模式**：清空自定义行高，所有行使用统一的 `_rowHeight`
-- **保持模式**：为非主条目行设置 `[index, _originalRowHeight]` 自定义高度
+原生 `updateFontSize` 会重设行高与虚拟列表选项。插件在同一次更新中重新读取原生高度、计算双行高度、恢复附件的自定义高度，并保持滚动位置。关闭标签或停用插件时清除对应的包装、定时器和监听器。
 
 ### 翻译与简记存储
 
@@ -137,24 +128,17 @@ VirtualizedTable._renderItem (patched)
 
 ```
 extra:
-  dualRowTranslation: 翻译后的标题
+  titleTranslation: 翻译后的标题
   remark: 用户添加的简记内容
 ```
 
-同时兼容 PDF Translate 的 `titleTranslation` 格式（优先读取 `dualRowTranslation`）。
-
-### 补充说明
-
-- **简记（remark）**：使用 `原标题+简记` 模式时，副标题内容从 extra 字段的 `remark` 键读取。
-  字号、颜色、间距、字重等设置与翻译标题共用同一组偏好。
-- **显示模式与行序**：核心逻辑由 `injectTranslation()` 函数统一处理。`displayMode` 决定标题内容（4 选 1），`titleOrder` 决定双行模式下的行序（2 选 1）。`secondLineContent` 动态决定副标题是翻译还是简记，`secondLineFirst` 控制 `.translation-first` CSS 类切换。
-- **兼容性**：v0.1.6 之前的 `翻译标题 ＋ 原标题` 与 `简记 ＋ 原标题` 配置在 v0.1.7 启动时自动迁移为 `原标题 ＋ 翻译标题/简记` + `副标题在上`。
+同时兼容 PDF Translate 的 `titleTranslation` 格式，读取时 `titleTranslation` 优先于 `dualRowTranslation`。
 
 ### 依赖关系
 
-- **PDF Translate API**：通过 `Zotero.PDFTranslate.api.translate(text, { pluginID, itemID })` 调用翻译
+- **PDF Translate API**：通过 `Zotero.PDFTranslate.api.translate(text, { pluginID, itemID, service })` 调用翻译
 - **Zotero Prefs**：通过 `extensions.zotero.dualtitle.*` 偏好键存储设置
-- **zotero-style**：通过 ztoolkit 的 `addRenderCellHook` 机制兼容，无需额外配置
+- **zotero-style**：已验证带颜色和 emoji 标签的条目在多插件组合下显示译名。插件及版本见 [验收清单](QA.md)
 
 ## 开发
 
@@ -166,7 +150,12 @@ src/
 ├── hooks.ts                    # 生命周期钩子（startup/shutdown/notify）
 ├── modules/
 │   ├── itemTreePatch.ts        # 核心：VirtualizedTable._renderItem 包装 + 翻译注入
-│   ├── menu.ts                 # 右键菜单注册
+│   ├── provider.ts             # PDF Translate 共享请求、超时与退避
+│   ├── titleFields.ts          # 译名校验、Extra 解析与保存
+│   ├── feedRefresh.ts          # 刷新订阅时保留本地译名和简记
+│   ├── automatic.ts            # 文库和订阅的新增条目队列
+│   ├── batch.ts                # 文库与订阅的独立补译任务
+│   ├── menu.ts                 # 右键菜单（未启用）
 │   └── translate.ts            # 翻译管理（PDF Translate API 调用）
 └── utils/
     ├── locale.ts               # 本地化

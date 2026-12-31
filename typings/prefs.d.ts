@@ -16,8 +16,10 @@ declare namespace _ZoteroTypes {
       "translationColorDark": string;
       "translationGap": number;
       "autoTranslate": boolean;
+      "feedTranslate": boolean;
       "rowHeightMultiplier": string;
       "childRowHeightMode": string;
+      "chineseRowHeightMode": string;
     };
   }
 }

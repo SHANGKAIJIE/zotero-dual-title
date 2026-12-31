@@ -18,7 +18,9 @@ const DEFAULT_VALUES: Record<string, any> = {
   translationGap: 2,
   rowHeightMultiplier: "2",
   childRowHeightMode: "keep",
+  chineseRowHeightMode: "follow",
   autoTranslate: true,
+  feedTranslate: false,
 };
 
 export function getPref<K extends keyof PluginPrefsMap>(key: K) {

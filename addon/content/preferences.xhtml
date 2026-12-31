@@ -26,6 +26,50 @@
     font-size: 12px;
     margin: 4px 0 0 126px;
   }
+  .dualtitle-batch-row, .dualtitle-batch-feedback {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    column-gap: .55em;
+  }
+  .dualtitle-batch-row {
+    flex-wrap: wrap;
+    row-gap: .25em;
+  }
+  .dualtitle-batch-row > checkbox {
+    margin-inline-end: 0;
+  }
+  #dualtitle-feed-batch-row:lang(zh) > checkbox {
+    margin-inline-end: 2em;
+  }
+  .dualtitle-batch-start {
+    margin-inline: 0;
+    min-width: 6em;
+    flex: none;
+  }
+  .dualtitle-batch-start:lang(en) {
+    min-width: 11em;
+  }
+  .dualtitle-batch-feedback {
+    max-width: 100%;
+    font-size: .93em;
+    font-variant-numeric: tabular-nums;
+    color: var(--fill-secondary, inherit);
+  }
+  .dualtitle-batch-progress {
+    flex: 0 1 5em;
+    width: 5em;
+    min-width: 3em;
+    height: .55em;
+    margin: 0;
+  }
+  .dualtitle-batch-status {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .dualtitle-batch-feedback[hidden], .dualtitle-batch-progress[hidden] {
+    display: none;
+  }
 </html:style>
 <vbox
   onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window });"
@@ -86,12 +130,26 @@
       <label data-l10n-id="pref-gap-unit" style="margin-left: 4px" />
     </hbox>
 
-    <!-- 新条目自动翻译 -->
-    <checkbox
-      id="zotero-prefpane-__addonRef__-autoTranslate"
-      preference="autoTranslate"
-      data-l10n-id="pref-auto-translate"
-    />
+    <html:div id="dualtitle-batch-row" class="dualtitle-batch-row">
+      <checkbox id="zotero-prefpane-__addonRef__-autoTranslate"
+        preference="autoTranslate" data-l10n-id="pref-auto-translate"/>
+      <button id="dualtitle-batch-start" class="dualtitle-batch-start" data-l10n-id="pref-batch-start"/>
+      <html:div id="dualtitle-batch-feedback" class="dualtitle-batch-feedback" hidden="hidden">
+        <html:span id="dualtitle-batch-status" class="dualtitle-batch-status" role="status" aria-atomic="true"></html:span>
+        <html:progress id="dualtitle-batch-progress" class="dualtitle-batch-progress" hidden="hidden"
+          aria-labelledby="dualtitle-batch-status"></html:progress>
+      </html:div>
+    </html:div>
+    <html:div id="dualtitle-feed-batch-row" class="dualtitle-batch-row">
+      <checkbox id="zotero-prefpane-__addonRef__-feedTranslate"
+        preference="feedTranslate" data-l10n-id="pref-feed-translate"/>
+      <button id="dualtitle-feed-batch-start" class="dualtitle-batch-start" data-l10n-id="pref-feed-batch-start"/>
+      <html:div id="dualtitle-feed-batch-feedback" class="dualtitle-batch-feedback" hidden="hidden">
+        <html:span id="dualtitle-feed-batch-status" class="dualtitle-batch-status" role="status" aria-atomic="true"></html:span>
+        <html:progress id="dualtitle-feed-batch-progress" class="dualtitle-batch-progress" hidden="hidden"
+          aria-labelledby="dualtitle-feed-batch-status"></html:progress>
+      </html:div>
+    </html:div>
   </groupbox>
 
   <!-- ============ 副标题 ============ -->
@@ -195,6 +253,20 @@
       <label class="pref-label" data-l10n-id="pref-child-row-height" />
       <menulist
         id="zotero-prefpane-__addonRef__-childRowHeightMode"
+        style="min-width: 200px"
+      >
+        <menupopup>
+          <menuitem value="follow" data-l10n-id="pref-child-row-height-follow" />
+          <menuitem value="keep" data-l10n-id="pref-child-row-height-keep" />
+        </menupopup>
+      </menulist>
+    </hbox>
+
+    <!-- 中文原标题行高 -->
+    <hbox align="center">
+      <label class="pref-label" data-l10n-id="pref-chinese-row-height" />
+      <menulist
+        id="zotero-prefpane-__addonRef__-chineseRowHeightMode"
         style="min-width: 200px"
       >
         <menupopup>

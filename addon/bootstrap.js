@@ -1,6 +1,19 @@
 /* eslint-disable no-undef */
 
 var chromeHandle;
+var queueWrites = Promise.resolve();
+function queueFile() {
+  return PathUtils.join(Services.dirsvc.get("ProfD", Ci.nsIFile).path, "dualtitle-pending-v1.json");
+}
+function writeQueue(rows) {
+  const path = queueFile();
+  queueWrites = queueWrites.catch(() => {}).then(() =>
+    rows.length
+      ? IOUtils.writeJSON(path, rows, { tmpPath: path + ".tmp", flush: true })
+      : IOUtils.remove(path, { ignoreAbsent: true }),
+  );
+  return queueWrites;
+}
 
 function install(data, reason) {}
 
@@ -39,7 +52,10 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
       },
     };
     prefsCtx._globalThis = prefsCtx;
-    Services.scriptloader.loadSubScript(`${rootURI}prefs.js`, prefsCtx);
+    Services.scriptloader.loadSubScriptWithOptions(`${rootURI}prefs.js`, {
+      target: prefsCtx,
+      allowUnsafeURL: true,
+    });
 
     // 修复：如果 rowHeightMultiplier 之前被存储为 INT 类型（旧版本），
     // 清除旧值并以 STRING 类型重新设置，避免 setIntPref 截断小数
@@ -52,33 +68,48 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
         try { oldVal = String(Services.prefs.getIntPref(rhmKey)); } catch (e) {}
         Services.prefs.clearUserPref(rhmKey);
         Services.prefs.setStringPref(rhmKey, oldVal);
-        Zotero.log("[DualTitle] Migrated rowHeightMultiplier from INT to STRING: " + oldVal);
+        Zotero.debug("[DualTitle] Migrated rowHeightMultiplier from INT to STRING: " + oldVal);
       } else if (prefType === 0) {
         // 未设置，创建为 STRING
         Services.prefs.setStringPref(rhmKey, "2");
-        Zotero.log("[DualTitle] Created rowHeightMultiplier as STRING: 2");
+        Zotero.debug("[DualTitle] Created rowHeightMultiplier as STRING: 2");
       }
     } catch (e) {
-      Zotero.log("[DualTitle] rowHeightMultiplier migration failed: " + e);
+      Zotero.debug("[DualTitle] rowHeightMultiplier migration failed: " + e);
     }
   } catch (e) {
-    Zotero.log("[DualTitle] prefs.js load failed: " + e);
+    Zotero.debug("[DualTitle] prefs.js load failed: " + e);
   }
 
   const ctx = {
-    rootURI,
+    dualQueue: {
+      async read() {
+        const path = queueFile();
+        return (await IOUtils.exists(path)) ? IOUtils.readJSON(path) : [];
+      },
+      write: writeQueue,
+    },
+    rootURI, Zotero, Services, setTimeout, clearTimeout, Localization,
   };
   ctx._globalThis = ctx;
 
-  Services.scriptloader.loadSubScript(
+  Services.scriptloader.loadSubScriptWithOptions(
     `${rootURI}content/scripts/__addonRef__.js`,
-    ctx,
+    { target: ctx, allowUnsafeURL: true },
   );
   Zotero.__addonInstance__.hooks.onStartup();
 }
 
 async function onMainWindowLoad({ window }, reason) {
   Zotero.__addonInstance__?.hooks.onMainWindowLoad(window);
+}
+
+function onLibraryViewLoad({ window, libraryView }) {
+  Zotero.__addonInstance__?.hooks.onLibraryViewLoad(window, libraryView);
+}
+
+function onLibraryViewUnload({ window, libraryView }) {
+  Zotero.__addonInstance__?.hooks.onLibraryViewUnload(window, libraryView);
 }
 
 async function onMainWindowUnload({ window }, reason) {
@@ -101,7 +132,7 @@ function shutdown({ id, version, resourceURI, rootURI }, reason) {
     .getService(Components.interfaces.nsIStringBundleService)
     .flushBundles();
 
-  Cu.unload(`${rootURI}content/scripts/__addonRef__.js`);
+
 
   if (chromeHandle) {
     chromeHandle.destruct();
@@ -109,4 +140,6 @@ function shutdown({ id, version, resourceURI, rootURI }, reason) {
   }
 }
 
-function uninstall(data, reason) {}
+async function uninstall(data, reason) {
+  if (reason === ADDON_UNINSTALL) await writeQueue([]);
+}

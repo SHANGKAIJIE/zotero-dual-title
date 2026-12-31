@@ -19,6 +19,11 @@ export default defineConfig({
     makeUpdateJson: {
       updates: [
         {
+          version: "0.1.8",
+          update_link:
+            "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.8/dual-title.xpi",
+        },
+        {
           version: "0.1.7",
           update_link:
             "https://github.com/SHANGKAIJIE/zotero-dual-title/releases/download/v0.1.7/dual-title.xpi",

@@ -5,7 +5,7 @@
  */
 
 import { config } from "../../package.json";
-import { translateTitle } from "./translate";
+import { translateBatch } from "./translate";
 
 let _registeredMenuID: string | false | null = null;
 
@@ -41,9 +41,7 @@ export function registerMenu() {
           onCommand: async (event: any, context: any) => {
             try {
               if (!context.items?.length) return;
-              for (const item of context.items) {
-                await translateTitle(item);
-              }
+              await translateBatch(context.items);
               try {
                 (Zotero as any).ZoteroPane?.itemsView?.refresh?.();
               } catch (e) {}

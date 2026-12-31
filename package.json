@@ -1,7 +1,7 @@
 {
   "name": "zotero-dual-title",
   "type": "module",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Dual Title for Zotero — Display translated titles as a second row in the item list",
   "config": {
     "addonName": "Dual Title",
@@ -26,7 +26,7 @@
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
     "release": "zotero-plugin release",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "python build-local.py && node tests/batch.cjs && node tests/auto.cjs && node tests/feed.cjs && node tests/queue.cjs && node tests/failures.cjs && node tests/stress.cjs && node tests/modules.cjs",
     "update-deps": "npm update --save"
   },
   "dependencies": {
